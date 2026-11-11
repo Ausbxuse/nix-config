@@ -22,10 +22,9 @@ in {
 
   # LESLEY's model (Valkrie on timy): Gemma 4 26B in Google's own 4-bit (trained for it, QAT),
   # always loaded, served by llama.cpp's server (Ollama until 10 November: as smart on her 56 test
-  # messages, 51 each, and 2.6 GB smaller, so her conversations get 128k each again with room
-  # for pictures). Only on the tailnet address, timy's one way into razy (the Headscale policy),
+  # messages, 51 each, and 2.6 GB smaller). Only on the tailnet address, timy's one way into razy (the Headscale policy),
   # at Ollama's port, so nothing on timy changed. Two conversations cached at once, her window
-  # and a call; her lesley.env on timy compacts at 120k, under the 128k (llama.cpp turns a
+  # and a call; her lesley.env on timy compacts at 88k, under the 96k (llama.cpp turns a
   # longer one down where Ollama cut its start).
   services.ollama-agent.enable = false;
   systemd.user.services.gemma = let
@@ -65,14 +64,17 @@ in {
     Service = {
       ExecStartPre = ["${tailnet}" "${fetch}"];
       # Thinking off (the user's wish; the relay's "thinking disabled" isn't read by llama.cpp),
-      # the conversations' memory in 8 bits as before. Its picture reader runs on the CPU (a picture
-      # takes a second or two longer) to leave her voice and ears room on the GPU (gpu-004 let go).
+      # the conversations' memory in 8 bits as before. Her voice shares the GPU (gpu-004 let go,
+      # 10 November: 8.1 GB), so its picture reader runs on the CPU (a picture takes a second or two
+      # longer), the conversations get 96k each, and 5 of its 30 layers keep their experts in RAM
+      # (each answer about 0.15 s later; measured on razy, 4 layers there wrote 104 tokens a second,
+      # none 191).
       ExecStart = lib.concatStringsSep " " [
         "${llama}/bin/llama-server"
         "-m ${dir}/gemma-4-26B_q4_0-it.gguf --mmproj ${dir}/gemma-4-26B-it-mmproj.gguf --no-mmproj-offload -a gemma4:26b"
         "--host ${host} --port 11434 --no-webui"
         "--jinja --reasoning off"
-        "-c 262144 -np 2 -ngl 99 -fa on -ctk q8_0 -ctv q8_0"
+        "-c 196608 -np 2 -ngl 99 --n-cpu-moe 5 -fa on -ctk q8_0 -ctv q8_0"
       ];
       # The first start fetches 16 GB.
       TimeoutStartSec = "2h";
