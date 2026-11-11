@@ -58,10 +58,12 @@
     };
     Install.WantedBy = ["default.target"];
   };
+  # Her voice and ears (Valkrie's gpu-voice) on razy beside her Gemma, since 10 November: gpu-004
+  # let go. While razy is away the hub speaks with Kokoro and hears with Whisper here.
   systemd.user.services.valkrie-voice-tunnel = {
-    Unit.Description = "LESLEY's voice on zhenyu@100.64.0.8, at localhost:8799";
+    Unit.Description = "LESLEY's voice on zhenyu@100.64.0.1, at localhost:8799";
     Service = {
-      ExecStart = "${pkgs.openssh}/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L 127.0.0.1:8799:127.0.0.1:44784 zhenyu@100.64.0.8";
+      ExecStart = "${pkgs.openssh}/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L 127.0.0.1:8799:127.0.0.1:44784 zhenyu@100.64.0.1";
       Restart = "always";
       RestartSec = 5;
     };
