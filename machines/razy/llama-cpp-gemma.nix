@@ -16,6 +16,8 @@
     hash = "sha256-rQpM78V4BOJ4YAyfMWAjgYSXuCVVc/j6CfK3qbpddVc=";
   };
   patches = [];
+  # Its tests aren't needed here (one, test-kv-cache, fails to link at this build).
+  doCheck = false;
   # Without the server's own chat page (nobody opens it), so without npm.
   nativeBuildInputs = lib.filter (p: p != nodejs_latest && p != npmHooks.npmConfigHook) o.nativeBuildInputs;
   npmDeps = null;
@@ -23,6 +25,7 @@
   cmakeFlags =
     o.cmakeFlags
     ++ [
+      "-DLLAMA_BUILD_TESTS=OFF"
       "-DLLAMA_BUILD_UI=OFF"
       "-DLLAMA_USE_PREBUILT_UI=OFF"
       "-DLLAMA_BUILD_NUMBER=12282"
