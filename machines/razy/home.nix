@@ -20,60 +20,65 @@ in {
 
   home.packages = [pkgs.wechat];
 
-  # LESLEY's model (Valkrie on timy): Gemma 4 26B, always loaded. Only on the
-  # tailnet address, timy's one way into razy (the Headscale policy). Two
-  # conversations cached at once, her window and a call, 96k each; her
-  # lesley.env on timy compacts at 88k, under Ollama's cut. contextLength is
-  # per conversation (Ollama allocates it times parallel): at 128k each, Gemma,
-  # its draft model and the vision encoder left about 140 MB of the 24 GB free,
-  # and a picture needs 293 MB, so every picture crashed the runner.
-  services.ollama-agent = {
-    enable = true;
+  # LESLEY's model (Valkrie on timy): Gemma 4 26B in Google's own 4-bit (trained for it, QAT),
+  # always loaded, served by llama.cpp's server (Ollama until 10 November: as smart on her 56 test
+  # messages, 51 each, and 2.6 GB smaller, so her conversations get 128k each again with room
+  # for pictures). Only on the tailnet address, timy's one way into razy (the Headscale policy),
+  # at Ollama's port, so nothing on timy changed. Two conversations cached at once, her window
+  # and a call; her lesley.env on timy compacts at 120k, under the 128k (llama.cpp turns a
+  # longer one down where Ollama cut its start).
+  services.ollama-agent.enable = false;
+  systemd.user.services.gemma = let
     host = "100.64.0.1";
-    port = 11434;
-    contextLength = 98304;
-    flashAttention = true;
-    kvCacheType = "q8_0";
-    parallel = 2;
-    maxLoadedModels = 1;
-    modelsDir = "${config.home.homeDirectory}/.local/state/ollama/models";
-    idleKeepAlive = "-1";
-    autoStart = true;
-    # (Its preloader loads only when docked; the warm-up below always does.)
-    preloadModel = "";
-    stopOnBattery = false;
-  };
-
-  # At boot, wait for Tailscale to give razy its tailnet address (the only
-  # one Ollama listens on; before it, the bind fails), then load Gemma as soon
-  # as the server answers, so her first reply after a reboot is quick too.
-  systemd.user.services.ollama = let
-    cfg = config.services.ollama-agent;
-    tailnet = pkgs.writeShellScript "ollama-wait-for-tailnet" ''
+    dir = "${config.home.homeDirectory}/.local/state/gemma";
+    llama = pkgs.callPackage ./llama-cpp-gemma.nix {};
+    # At boot, wait for Tailscale to give razy its tailnet address (the only one it listens on;
+    # before it, the bind fails).
+    tailnet = pkgs.writeShellScript "gemma-wait-for-tailnet" ''
       for _ in $(${pkgs.coreutils}/bin/seq 300); do
-        ${pkgs.iproute2}/bin/ip -4 -o addr show | ${pkgs.gnugrep}/bin/grep -q " ${cfg.host}/" && exit 0
+        ${pkgs.iproute2}/bin/ip -4 -o addr show | ${pkgs.gnugrep}/bin/grep -q " ${host}/" && exit 0
         ${pkgs.coreutils}/bin/sleep 1
       done
-      echo "no ${cfg.host} after 5 minutes" >&2
+      echo "no ${host} after 5 minutes" >&2
       exit 1
     '';
-    warm = pkgs.writeShellScript "ollama-warm-gemma" ''
-      url=http://${cfg.host}:${toString cfg.port}
-      for _ in $(${pkgs.coreutils}/bin/seq 30); do
-        ${pkgs.coreutils}/bin/sleep 2
-        ${pkgs.curl}/bin/curl -s -m 2 "$url/" >/dev/null && break
-      done
-      exec ${pkgs.curl}/bin/curl -s -m 120 "$url/api/generate" \
-        -d '{"model":"gemma4:26b","keep_alive":-1}' >/dev/null
+    # The model and its picture reader, fetched once (16 GB), at the revision tried and checked.
+    fetch = pkgs.writeShellScript "gemma-fetch" ''
+      set -eu
+      export PATH=${lib.makeBinPath [pkgs.coreutils pkgs.curl]}
+      mkdir -p ${dir}
+      get() {
+        [ -s "${dir}/$1" ] && return 0
+        curl -fL --retry 10 --retry-all-errors -C - -o "${dir}/$1.part" \
+          "https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf/resolve/d1c082be9cf3c8a514acf63b8761f4b41935842e/$1"
+        echo "$2  ${dir}/$1.part" | sha256sum -c --quiet
+        mv "${dir}/$1.part" "${dir}/$1"
+      }
+      get gemma-4-26B_q4_0-it.gguf 3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d
+      get gemma-4-26B-it-mmproj.gguf a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b
     '';
   in {
-    Unit.Description = lib.mkForce "Ollama (Gemma 4 for LESLEY on timy)";
-    Service = {
-      ExecStartPre = "${tailnet}";
-      ExecStartPost = "${warm}";
-      TimeoutStartSec = 480;
-      RestartSec = lib.mkForce 10;
+    Unit = {
+      Description = "Gemma 4 for LESLEY on timy (llama.cpp)";
+      After = ["network-online.target"];
     };
+    Service = {
+      ExecStartPre = ["${tailnet}" "${fetch}"];
+      # Thinking off (the user's wish; the relay's "thinking disabled" isn't read by llama.cpp),
+      # everything on the GPU, the conversations' memory in 8 bits as before.
+      ExecStart = lib.concatStringsSep " " [
+        "${llama}/bin/llama-server"
+        "-m ${dir}/gemma-4-26B_q4_0-it.gguf --mmproj ${dir}/gemma-4-26B-it-mmproj.gguf -a gemma4:26b"
+        "--host ${host} --port 11434 --no-webui"
+        "--jinja --reasoning off"
+        "-c 262144 -np 2 -ngl 99 -fa on -ctk q8_0 -ctv q8_0"
+      ];
+      # The first start fetches 16 GB.
+      TimeoutStartSec = "2h";
+      Restart = "always";
+      RestartSec = 10;
+    };
+    Install.WantedBy = ["default.target"];
   };
 
   # Server mode on AC (see razy-inhibit-lid-suspend-while-docked): never

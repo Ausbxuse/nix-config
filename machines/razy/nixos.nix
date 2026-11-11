@@ -278,6 +278,22 @@ in {
     '';
   };
 
+  # The same for LESLEY's Gemma on llama.cpp (home.nix: gemma): its server stops before sleep,
+  # letting go of the GPU, and starts again on waking (this unit stops once sleep is over).
+  systemd.services.razy-gemma-around-sleep = {
+    description = "Stop LESLEY's Gemma before sleep, start it after";
+    before = ["sleep.target"];
+    wantedBy = ["sleep.target"];
+    unitConfig.StopWhenUnneeded = true;
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      TimeoutStartSec = "20s";
+      ExecStart = "${pkgs.systemd}/bin/systemctl --machine=${const.username}@.host --user stop gemma.service";
+      ExecStop = "${pkgs.systemd}/bin/systemctl --machine=${const.username}@.host --user start --no-block gemma.service";
+    };
+  };
+
   # Avoid long suspend/resume cycles when an Ollama model (LESLEY's Gemma,
   # kept loaded) is still resident in NVIDIA VRAM.
   systemd.services.razy-unload-ollama-before-sleep = lib.mkIf ollamaAgent.enable {
