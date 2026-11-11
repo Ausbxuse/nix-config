@@ -65,10 +65,11 @@ in {
     Service = {
       ExecStartPre = ["${tailnet}" "${fetch}"];
       # Thinking off (the user's wish; the relay's "thinking disabled" isn't read by llama.cpp),
-      # everything on the GPU, the conversations' memory in 8 bits as before.
+      # the conversations' memory in 8 bits as before. Its picture reader runs on the CPU (a picture
+      # takes a second or two longer) to leave her voice and ears room on the GPU (gpu-004 let go).
       ExecStart = lib.concatStringsSep " " [
         "${llama}/bin/llama-server"
-        "-m ${dir}/gemma-4-26B_q4_0-it.gguf --mmproj ${dir}/gemma-4-26B-it-mmproj.gguf -a gemma4:26b"
+        "-m ${dir}/gemma-4-26B_q4_0-it.gguf --mmproj ${dir}/gemma-4-26B-it-mmproj.gguf --no-mmproj-offload -a gemma4:26b"
         "--host ${host} --port 11434 --no-webui"
         "--jinja --reasoning off"
         "-c 262144 -np 2 -ngl 99 -fa on -ctk q8_0 -ctv q8_0"
