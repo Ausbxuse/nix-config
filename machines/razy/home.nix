@@ -68,13 +68,14 @@ in {
       # 10 November: 8.1 GB), so its picture reader runs on the CPU (a picture takes a second or two
       # longer), the conversations get 96k each, and 5 of its 30 layers keep their experts in RAM
       # (each answer about 0.15 s later; measured on razy, 4 layers there wrote 104 tokens a second,
-      # none 191).
+      # none 191). A conversation moved out of the GPU (auto mode's safety checks take a slot) is kept
+      # in RAM to come back to: 1.6-3.7 GB each, so 12 GB, not 8, keeps her window's and a call's.
       ExecStart = lib.concatStringsSep " " [
         "${llama}/bin/llama-server"
         "-m ${dir}/gemma-4-26B_q4_0-it.gguf --mmproj ${dir}/gemma-4-26B-it-mmproj.gguf --no-mmproj-offload -a gemma4:26b"
         "--host ${host} --port 11434 --no-webui"
         "--jinja --reasoning off"
-        "-c 196608 -np 2 -ngl 99 --n-cpu-moe 5 -fa on -ctk q8_0 -ctv q8_0"
+        "-c 196608 -np 2 -ngl 99 --n-cpu-moe 5 -fa on -ctk q8_0 -ctv q8_0 --cache-ram 12288"
       ];
       # The first start fetches 16 GB.
       TimeoutStartSec = "2h";
