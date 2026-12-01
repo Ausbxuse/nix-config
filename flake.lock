@@ -306,6 +306,7 @@
         "nixgl": "nixgl",
         "nixpkgs": "nixpkgs_3",
         "sops-nix": "sops-nix",
+        "valerie": "valerie",
         "zsh-better-prompt": "zsh-better-prompt"
       }
     },
@@ -372,6 +373,27 @@
         "owner": "nix-systems",
         "repo": "default",
         "type": "github"
+      }
+    },
+    "valerie": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796031812,
+        "narHash": "sha256-m1uFJdcx0DO4fw3loHRwKgzjLlFofvlKt/5xFFJZYR8=",
+        "ref": "master",
+        "rev": "98e8f1d32855c1fa1c168ee58fe1726349c6686a",
+        "revCount": 125,
+        "type": "git",
+        "url": "file:///home/zhenyu/src/public/valerie"
+      },
+      "original": {
+        "ref": "master",
+        "type": "git",
+        "url": "file:///home/zhenyu/src/public/valerie"
       }
     },
     "zsh-better-prompt": {

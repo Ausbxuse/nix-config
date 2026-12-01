@@ -2,6 +2,7 @@
   config,
   lib,
   pkgs,
+  inputs,
   ...
 }: let
   defaultLocalModel = "qwen3.6:27b";
@@ -18,7 +19,11 @@ in {
     models = [defaultLocalModel];
   };
 
-  home.packages = [pkgs.wechat];
+  home.packages = [
+    # valerie: the GPUI workspace app (~/src/public/valerie); brings its .desktop entry and icon.
+    inputs.valerie.packages.${pkgs.stdenv.hostPlatform.system}.default
+    pkgs.wechat
+  ];
 
   # LESLEY's model (Valkrie on timy): Gemma 4 26B in Google's own 4-bit (trained for it, QAT),
   # always loaded, served by llama.cpp's server (Ollama until 10 November: as smart on her 56 test

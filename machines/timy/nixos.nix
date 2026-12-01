@@ -18,6 +18,11 @@
   services.printing.enable = lib.mkForce false;
   hardware.bluetooth.enable = lib.mkForce false;
 
+  # razy's nix-daemon (modules/nixos/build-client.nix) sends its builds here.
+  my.buildServer.clientKeys = [
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPOps4BCOpqLEDS2UQT88pkBcdURh3BEFa8DlOs22TCq root@razy-builder"
+  ];
+
   # Start the user services (Valkrie, agent hub, tmux) at boot; nobody logs in.
   users.users.${username}.linger = true;
 

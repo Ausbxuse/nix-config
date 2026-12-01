@@ -209,6 +209,7 @@ in {
       {
         commit.gpgsign = true;
         gpg.format = "ssh";
+        init.defaultBranch = "master";
         merge.tool = "nvim-conflict";
         mergetool = {
           prompt = false;
