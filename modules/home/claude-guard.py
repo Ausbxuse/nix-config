@@ -43,6 +43,8 @@ if tool == "Bash":
         block("keep the NVIDIA dGPU asleep: headless and test runs use the Intel iGPU only")
     if re.search(r"\bread\b[^;&|]*<\s*/dev/zero", c):
         block("read < /dev/zero never waits (no newline): it spins a core. Wait with timeout N tail -f /dev/null or the Monitor tool")
+    if re.search(at + r"(?:cp|install|mv|ln)\b[^;&|]*\s(?:~|\$HOME|/home/zhenyu)/\.claude/(?:hooks/|settings\.json)", c, re.M):
+        block("~/.claude/hooks and settings.json are Home Manager's: a plain file there breaks `just sys` (would be clobbered); edit nix-config and let `just sys` install it")
     if re.search(r"prime\.sync|prime-select\s+nvidia", c):
         block("razy stays on PRIME offload")
 
