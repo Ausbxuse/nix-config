@@ -76,11 +76,31 @@ class LiveFeed:
         self.heartbeat, self.replay_bytes = heartbeat, replay_bytes
         self.condition, self.dirty = threading.Condition(), threading.Event()
         self.refs, self.latest, self.pending = Counter(), {}, {}
+        # Each topic's own poll: every second while it changes, backing off to the heartbeat
+        # while it doesn't. A wake (an action, an event, a scan that saw a change) reads at
+        # once: everything, or the state and the changed agents' previews; never more than
+        # once a second per topic.
+        self.backoff, self.urgent, self.recheck, self.started = {}, False, set(), {}
         self.events, self.bytes, self.sequence = deque(), 0, 0
         self.epoch, self.thread = secrets.token_hex(8), None
+        self.listeners = []  # called on every wake (the peer long-poll waiters)
         self.updates = Updates(limit=96, byte_limit=16*1024*1024)
 
-    def wake(self):
+    def wake(self, agents=None):
+        """Read every topic now, or with agents, the state and those agents' previews."""
+        for listener in self.listeners:
+            listener()
+        if agents is None:
+            self.urgent = True
+        else:
+            with self.condition:
+                for topic in self.refs:
+                    if self.refs[topic] and (topic == ('state',) or topic[1] in agents):
+                        interval, due = self.backoff.get(topic, (1, 0))
+                        if due == float('inf'):
+                            self.recheck.add(topic)
+                        else:
+                            self.backoff[topic] = (1, self.started.get(topic, 0) + 1)
         self.dirty.set()
 
     def close(self):
@@ -89,44 +109,79 @@ class LiveFeed:
             self.condition.notify_all()
 
     def refresh(self, topic):
+        changed = True
         try:
             value = self.snapshot() if topic == ('state',) else self.preview(*topic[1:])
-            self.publish(topic, value)
+            changed = self.publish(topic, value)
         except Exception as exc:
-            self.publish(topic, {'error': str(exc)[:300]}, error=True)
+            changed = self.publish(topic, {'error': str(exc)[:300]}, error=True)
+        finally:
+            self.reschedule(topic, changed)
+
+    def reschedule(self, topic, changed):
+        with self.condition:
+            interval = 1 if changed else min(self.backoff.get(topic, (1, 0))[0] * 2, self.heartbeat)
+            # A wake that came while this read was in flight may have missed its change: read again now.
+            again = topic in self.recheck
+            self.recheck.discard(topic)
+            # Never more than one read a second per topic, however often it's woken.
+            due = self.started.get(topic, 0) + 1 if again else time.monotonic() + interval
+            self.backoff[topic] = (1 if again else interval, due)
+        if again:
+            self.dirty.set()
 
     def publish(self, topic, value, error=False):
         now = time.monotonic()
         fingerprint = hashlib.sha256(encoded(meaningful(value))).digest()
         with self.condition:
             old = self.latest.get(topic)
-            if old and old['fingerprint'] == fingerprint and old['error'] == error and now - old['at'] < self.heartbeat:
-                return
+            same = bool(old and old['fingerprint'] == fingerprint and old['error'] == error)
+            if same and now - old['at'] < self.heartbeat:
+                return False
             scope = json.dumps(topic)
-            packet = self.updates.response(scope, value, old['version'] if old and old['error'] == error else '')
+            packet, size = self.updates.sized_response(scope, value, old['version'] if old and old['error'] == error else '')
             frame = {'topic': list(topic), 'packet': packet, 'error': error}
             self.latest[topic] = dict(value=copy.deepcopy(value), version=packet['version'], fingerprint=fingerprint, at=now, error=error)
             self.sequence += 1
             event = {'id': self.epoch + ':' + str(self.sequence), 'event': 'update', 'data': frame}
-            size = len(encoded(event))
+            size += 160 + len(scope)  # (the frame around the packet: its keys, topic and id)
             self.events.append((self.sequence, topic, event, size))
             self.bytes += size
             while len(self.events) > 256 or self.bytes > self.replay_bytes:
                 self.bytes -= self.events.popleft()[3]
             self.condition.notify_all()
+            return not same
 
     def run(self):
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix='hub-live') as pool:
+        # Two readers, not four: on a GIL they ran no faster, and handing the lock between four
+        # woke the processor hundreds of times a second (7 December, razy on battery).
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix='hub-live') as pool:
             while not self.stop.is_set():
-                self.dirty.wait(1)
+                with self.condition:
+                    due = min((self.backoff.get(topic, (1, 0))[1] for topic in self.refs if self.refs[topic]),
+                              default=float('inf'))
+                self.dirty.wait(min(max(due - time.monotonic(), 0), self.heartbeat))
                 self.dirty.clear()
                 with self.condition:
+                    urgent, self.urgent = self.urgent, False
+                    now = time.monotonic()
                     for topic in list(self.latest):
                         if not self.refs[topic]:
                             self.latest.pop(topic, None)
+                            self.backoff.pop(topic, None)
+                            self.started.pop(topic, None)
                     for topic in list(self.refs):
                         if self.refs[topic] and (topic not in self.pending or self.pending[topic].done()):
-                            self.pending[topic] = pool.submit(self.refresh, topic)
+                            interval, due = self.backoff.get(topic, (1, 0))
+                            if urgent:  # as soon as the one-read-a-second spacing allows
+                                interval, due = 1, min(due, self.started.get(topic, 0) + 1)
+                                self.backoff[topic] = (interval, due)
+                            if now >= due:
+                                self.backoff[topic] = (interval, float('inf'))  # until this read finishes
+                                self.started[topic] = now
+                                self.pending[topic] = pool.submit(self.refresh, topic)
+                        elif self.refs[topic] and urgent:
+                            self.recheck.add(topic)
                         elif not self.refs[topic] and (topic not in self.pending or self.pending[topic].done()):
                             self.pending.pop(topic, None)
                             del self.refs[topic]

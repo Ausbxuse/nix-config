@@ -28,6 +28,10 @@ def row(**overrides):
     return bridge.SEP.join(values.get(key, "") for key in bridge.FIELDS)
 
 
+def blank(connection, requests):
+    return [""] * len(requests)
+
+
 class FreshPreviewTests(unittest.TestCase):
     def setUp(self):
         self.hub = Hub.__new__(Hub)
@@ -182,7 +186,8 @@ class RoutingTests(unittest.TestCase):
             results = []
             refresh = threading.Thread(target=lambda: results.append(hub.refresh()), daemon=True)
             try:
-                with patch.object(bridge, 'list_agents', side_effect=scan), patch.object(bridge, 'capture', return_value=''):
+                with patch.object(bridge, 'list_agents', side_effect=scan), patch.object(bridge, 'capture', return_value=''), \
+                        patch.object(bridge, 'captures', side_effect=blank):
                     thread.start()
                     self.assertTrue(scanning.wait(1))
                     refresh.start()
@@ -235,7 +240,7 @@ class RoutingTests(unittest.TestCase):
             hub.scan_wake['local'] = Mock(wait=Mock(side_effect=after_scan))
             try:
                 with patch.object(bridge, 'list_agents', side_effect=lambda connection:bridge.parse_panes(row(), connection)), \
-                        patch.object(bridge, 'capture', return_value=''), \
+                        patch.object(bridge, 'capture', return_value=''), patch.object(bridge, 'captures', side_effect=blank), \
                         patch.object(hub, 'agent_observation', side_effect=lambda *args:next(observations)):
                     hub._poll_connection('local')
                 self.assertEqual([turn for turn, _ in scans], ['one', 'two', 'two'])
@@ -319,7 +324,7 @@ class RoutingTests(unittest.TestCase):
                 hub.stop.set()
                 return []
             try:
-                with patch.object(bridge, "list_agents", side_effect=scan), patch.object(bridge, "capture", return_value=""), patch.object(hub, "event", side_effect=sqlite3.OperationalError("database or disk is full")), self.assertLogs(level="ERROR"):
+                with patch.object(bridge, "list_agents", side_effect=scan), patch.object(bridge, "capture", return_value=""), patch.object(bridge, "captures", side_effect=blank), patch.object(hub, "event", side_effect=sqlite3.OperationalError("database or disk is full")), self.assertLogs(level="ERROR"):
                     hub.poll_connection("local")
                 self.assertEqual(hub.mesh.save_cache.call_count, 2)
                 hub.mesh = None
@@ -507,6 +512,32 @@ class RoutingTests(unittest.TestCase):
                 bridge.queue(self.local, expected, 'x')
             paste.assert_not_called()
 
+    def test_claude_between_two_steps_is_looked_at_again_before_a_draft_is_claimed(self):
+        expected = dict(bridge.parse_panes(row(), self.local)[0], runtime='claude')
+        # the cursor outside the box for a moment, then back: the message is sent
+        with patch.object(bridge, 'verify_agent', return_value=expected), patch.object(bridge, 'capture', return_value='screen'), \
+                patch.object(bridge, 'classify', return_value=('idle', '')), patch('claude_models.empty_editor', side_effect=[False, False, True]), \
+                patch.object(bridge, 'capture_terminal', return_value='screen'), patch.object(bridge.time, 'sleep'), \
+                patch.object(bridge, 'submit') as submit, patch.object(bridge, 'queue') as queue:
+            self.assertIsNone(bridge.send(self.local, expected, 'go on'))
+            submit.assert_called_once()
+            queue.assert_not_called()
+        # it was mid-turn after all: queued, not refused as a draft
+        with patch.object(bridge, 'verify_agent', return_value=expected), patch.object(bridge, 'capture', return_value='screen'), \
+                patch.object(bridge, 'classify', side_effect=[('idle', ''), ('running', '')]), patch('claude_models.empty_editor', return_value=False), \
+                patch.object(bridge, 'capture_terminal', return_value='screen'), patch.object(bridge.time, 'sleep'), \
+                patch.object(bridge, 'submit') as submit, patch.object(bridge, 'queue', return_value='queued') as queue:
+            self.assertEqual(bridge.send(self.local, expected, 'go on'), 'queued')
+            submit.assert_not_called()
+        # a real draft stays a draft
+        with patch.object(bridge, 'verify_agent', return_value=expected), patch.object(bridge, 'capture', return_value='screen'), \
+                patch.object(bridge, 'classify', return_value=('idle', '')), patch('claude_models.empty_editor', return_value=False), \
+                patch.object(bridge, 'capture_terminal', return_value='screen'), patch.object(bridge.time, 'sleep'), \
+                patch.object(bridge, 'submit') as submit:
+            with self.assertRaisesRegex(bridge.BridgeError, 'terminal draft'):
+                bridge.send(self.local, expected, 'go on')
+            submit.assert_not_called()
+
     def test_a_message_left_in_claudes_box_after_its_enter_gets_enter_again(self):
         # Now and then Claude lost the Enter after a paste: the message sat in its box unsent.
         expected = dict(bridge.parse_panes(row(), self.local)[0], runtime='claude')
@@ -682,7 +713,8 @@ class RoutingTests(unittest.TestCase):
         def preview(*args):
             return "• Working (1m • esc to interrupt)" if observed == 1 else "• The reply.\nWorked for 1m\n› Ready for an instruction"
 
-        with tempfile.TemporaryDirectory() as directory, patch.object(bridge, "list_agents", side_effect=agents), patch.object(bridge, "capture", side_effect=preview):
+        with tempfile.TemporaryDirectory() as directory, patch.object(bridge, "list_agents", side_effect=agents), patch.object(bridge, "capture", side_effect=preview), \
+                patch.object(bridge, "captures", side_effect=lambda connection, requests: [preview() for _ in requests]):
             hub = Hub(directory, poll_interval=0.03)
             try:
                 for _ in range(50):

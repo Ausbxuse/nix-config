@@ -1,0 +1,5 @@
+/* Dark top bar: stylesheet.css as is. GNOME reloads an extension's
+   stylesheet on a colour-scheme change only when the loaded file is a
+   -dark/-light variant; with stylesheet.css as the dark one, a session that
+   started dark stayed dark after switching to light. */
+@import url("stylesheet.css");

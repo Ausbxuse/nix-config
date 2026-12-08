@@ -25,7 +25,8 @@ class FederationTests(unittest.TestCase):
         self.urls = {key: f'http://127.0.0.1:{server.server_port}' for key, server in self.servers.items()}
         self.hubs = {}
         self.patches = [patch.object(Mesh, 'start'), patch.object(bridge, 'list_agents', side_effect=lambda conn: bridge.parse_panes(row(), conn)),
-                        patch.object(bridge, 'capture', return_value='› Ready for an instruction')]
+                        patch.object(bridge, 'capture', return_value='› Ready for an instruction'),
+                        patch.object(bridge, 'captures', side_effect=lambda conn, requests: ['› Ready for an instruction'] * len(requests))]
         for item in self.patches:
             item.start()
         for key in ('a', 'b'):

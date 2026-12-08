@@ -89,8 +89,10 @@ class Archive:
         self.directory.chmod(0o700)
         self.path = self.directory / 'archive-v1.sqlite'
         home = Path.home()
-        self.roots = roots if roots is not None else [('codex', home / '.codex/sessions'),
-                    ('codex', home / '.codex/archived_sessions'), ('claude', home / '.claude/projects')]
+        codex = Path(os.environ.get('CODEX_HOME') or home / '.codex')
+        claude = Path(os.environ.get('CLAUDE_CONFIG_DIR') or home / '.claude')
+        self.roots = roots if roots is not None else [('codex', codex / 'sessions'),
+                    ('codex', codex / 'archived_sessions'), ('claude', claude / 'projects')]
         self.roots = [(runtime, Path(path).resolve()) for runtime, path in self.roots]
         self.stop = stop or threading.Event()
         self.wake = threading.Event()
@@ -491,6 +493,48 @@ class Archive:
                 'generation': row['generation'], 'missing': bool(row['missing']), 'agent_id': row['agent']})
         return {'items': items, 'status': self.status()}
 
+    def sessions(self, project='', limit=200):
+        """Past sessions, newest first: one row per native session (a resumed Codex
+        thread's newest log), optionally only those under a project directory."""
+        if not isinstance(project, str) or len(project) > 4096 or any(c in project for c in '\n\r\x00') or (project and not project.startswith('/')):
+            raise BridgeError('Invalid project directory')
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise BridgeError('Invalid session page')
+        project = project.rstrip('/') or ('/' if project else '')
+        clauses, args = ['s.missing=0'], []
+        if project and project != '/':
+            clauses.append('(s.cwd=? OR substr(s.cwd,1,?)=?)'); args += [project, len(project) + 1, project + '/']
+        with self.db() as db:
+            rows = db.execute('SELECT s.id,s.runtime,s.native_id,s.cwd,s.title,s.generation,b.title AS named,b.agent,'
+                              'COALESCE(MAX(m.sort_time),s.updated) AS last,MIN(m.sort_time) AS first,COUNT(m.rowid) AS count '
+                              'FROM archive_sessions s JOIN archive_messages m ON m.session=s.id LEFT JOIN archive_bindings b ON b.path=s.path WHERE '
+                              + ' AND '.join(clauses) + ' GROUP BY s.id ORDER BY last DESC,s.id DESC LIMIT ?', (*args, limit * 4)).fetchall()
+        seen, items = set(), []
+        for row in rows:
+            if (row['runtime'], row['native_id']) in seen:
+                continue
+            seen.add((row['runtime'], row['native_id']))
+            items.append({'session': row['id'], 'native_id': row['native_id'], 'runtime': row['runtime'], 'cwd': row['cwd'],
+                          'title': (row['named'] or row['title'] or Path(row['cwd']).name or row['runtime'])[:1000],
+                          'prompt': (row['title'] or '')[:300], 'updated': row['last'] or 0.0, 'started': row['first'] or row['last'] or 0.0,
+                          'messages': row['count'], 'generation': row['generation'], 'agent_id': row['agent']})
+            if len(items) == limit:
+                break
+        return {'items': items, 'status': self.status()}
+
+    def resume_target(self, key):
+        """What resuming an indexed session runs: its runtime, native id and directory."""
+        identifier(key)
+        with self.db() as db:
+            row = db.execute('SELECT runtime,native_id,cwd,title,missing FROM archive_sessions WHERE id=?', (key,)).fetchone()
+        if not row:
+            raise BridgeError('Archived conversation unavailable')
+        if row['missing']:
+            raise BridgeError('This conversation\'s log was removed; it can be read but not resumed.')
+        if row['runtime'] not in ('codex', 'claude') or not row['cwd'].startswith('/'):
+            raise BridgeError('This conversation cannot be resumed.')
+        return {'runtime': row['runtime'], 'native_id': row['native_id'], 'cwd': row['cwd'], 'title': row['title'] or Path(row['cwd']).name}
+
     def conversation(self, key, anchor='', direction='', generation='', offset=0):
         identifier(key)
         if direction not in ('', 'before', 'after') or not isinstance(anchor, str) or len(anchor) > 80 or type(offset) is not int or not 0 <= offset <= MAX_RECORD:
@@ -687,6 +731,43 @@ class ArchiveQueries:
         items = items[:20]
         return {'items': items, 'hosts': statuses, 'unavailable': errors,
                 'next': [items[-1]['sort_time'], items[-1]['key']] if more else None}
+
+    def sessions(self, value):
+        """Past sessions of every host (or one), newest first; `project` keeps those under it."""
+        project, selected = value.get('project', ''), value.get('host', '')
+        hosts = self.hosts()
+        if selected and selected not in hosts:
+            raise BridgeError('Unknown archive host')
+        if selected:
+            hosts = {selected: hosts[selected]}
+        def sessions(host):
+            if host == self.node:
+                self.hub.archive.start()
+                return self.hub.archive.sessions(project=project)
+            return self.remote(host, 'archive/sessions', {'project': project})
+        items, errors = [], []
+        with ThreadPoolExecutor(max_workers=min(8, len(hosts))) as pool:
+            requests = [(host, pool.submit(sessions, host)) for host in hosts]
+            for host, future in requests:
+                try:
+                    result = future.result()
+                    if not isinstance(result['items'], list) or len(result['items']) > 200:
+                        raise ValueError('Invalid session list')
+                    for item in result['items']:
+                        identifier(item['session']); identifier(item['generation'])
+                        uuid.UUID(item['native_id'])
+                        if item['runtime'] not in ('codex', 'claude') or any(type(item[key]) not in (int, float) or not math.isfinite(item[key]) for key in ('updated', 'started')) or type(item['messages']) is not int:
+                            raise ValueError('Invalid session')
+                        if any(not isinstance(item[key], str) or len(item[key]) > limit for key, limit in (('title', 1000), ('prompt', 300), ('cwd', 4096))):
+                            raise ValueError('Invalid session text')
+                        agent = item.get('agent_id')
+                        items.append({**{key: item[key] for key in ('session', 'native_id', 'runtime', 'cwd', 'title', 'prompt', 'updated', 'started', 'messages', 'generation')},
+                                      'agent_id': agent if isinstance(agent, str) and agent.startswith(host + ':') else None,
+                                      'host': host, 'host_label': hosts[host], 'key': host + ':' + item['session']})
+                except (BridgeError, ValueError, TypeError, KeyError, sqlite3.Error, OSError) as exc:
+                    errors.append({'host': host, 'label': hosts[host], 'error': str(exc)})
+        items.sort(key=lambda item: (item['updated'], item['key']), reverse=True)
+        return {'items': items[:200], 'unavailable': errors}
 
     def conversation(self, host, value):
         if host not in self.hosts():

@@ -1,5 +1,5 @@
 /* Light top bar: the tmux workbench light window-number colours
-   (theme-light.conf). GNOME loads this instead of stylesheet.css when the
+   (theme-light.conf). GNOME loads this instead of stylesheet-dark.css when the
    colour scheme is light. */
 @import url("stylesheet.css");
 

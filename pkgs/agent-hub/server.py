@@ -24,6 +24,7 @@ import socket
 import ssl
 import sqlite3
 import subprocess
+import sys
 import logging
 import threading
 import time
@@ -40,6 +41,11 @@ from media import read_video
 from thumbnails import Thumbnails
 from native import NativeCodex, NativeError, NativeImageUnavailable
 from approvals import Approvals
+import claude_hooks
+import codex_stream
+import steps as agent_steps
+from claude_hooks import ClaudeHooks
+from codex_stream import CodexSteps
 from attachments import Attachments, MAX_BYTES as MAX_IMAGE_BYTES
 from plans import load_plans
 from projects import project_context, search_agents, ProjectIdentity
@@ -50,7 +56,12 @@ import transcripts
 from transcripts import Transcripts
 from updates import Updates
 from static_assets import assets_for
-from live import SharedReads, LiveFeed
+from live import SharedReads, LiveFeed, meaningful
+
+# POSTs that only read: a controller polls /peer/worker/snapshot every second, and each
+# answered POST otherwise sent the live feed to re-read everything.
+QUIET_POSTS = {'/api/continuity', '/peer/worker/snapshot', '/peer/worker/switch-info', '/peer/worker/preview',
+               '/peer/worker/image/read', '/peer/worker/media', '/peer/worker/thumbnail'}
 from delivery import Deliveries, supervisor_request
 from continuity import Continuity
 from archive import Archive, ArchiveQueries
@@ -71,6 +82,11 @@ from spoken_reply import generate as spoken_answer, READ_ONLY_CONFIG
 ROOT = Path(__file__).resolve().parent
 ATTENTION = {"waiting", "blocked", "done"}
 DEFAULT_SUPERVISOR_MODEL = "gpt-6.1-sol"
+# Scans while nobody looks at an agent are this many intervals apart (5 s): hooks set a hooked
+# agent's tmux state themselves, so only an agent without hooks, or an interrupt, waits this long
+# to show. A once-a-second scan of every agent cost a tenth of a core all day (6 December, razy
+# on battery).
+QUIET_SCAN = 5
 VOICE_REPLY_STYLE = (
     "Paraphrase the supplied facts for a conversation, as if speaking directly to the user. "
     "Give the answer first, usually in one or two connected sentences. Use contractions and a natural rhythm. "
@@ -103,12 +119,15 @@ class Hub:
         self.stop = threading.Event()
         self.reads = SharedReads()
         self.terminal_themes = SharedReads(ttl=15)
-        self.live = LiveFeed(self.snapshot, self.preview, self.stop)
+        # Not through preview()'s shared read: the feed reads each topic once at a time already,
+        # and that cache's size check (an encode) and two copies were an eighth of the hub's time.
+        self.live = LiveFeed(self.snapshot, self._preview, self.stop)
         self.speech = LocalSpeech((node_config or {}).get('voice_remote', ''))
         self.speech.vocabulary = lambda: speech_names(self.snapshot(include_notifications=False).get('agents', []), self.mesh)
         self.csrf = secrets.token_urlsafe(32)
         self.backups = BackupStatus(self)
         self.poll_interval = poll_interval
+        self.looked_at = 0.0  # (monotonic) the last API request someone made: see scan_interval
         self.provider = provider
         self.codex_model = codex_model
         self.supervisor_model = supervisor_model
@@ -138,6 +157,9 @@ class Hub:
         self.native = NativeCodex()
         self.codex_account = CodexAccount(changed=self.account_changed)
         self.approvals = Approvals()
+        # Structured steps: hooks and the live Codex observer are opt-in (README "Steps").
+        self.claude_hooks = ClaudeHooks(self.state_dir, claude_hooks.enabled(node_config))
+        self.codex_steps = CodexSteps(enabled=codex_stream.enabled(node_config))
         self.transcript_hints = {}
         client_networks = (node_config or {}).get('allowed_clients')
         self.client_networks = None if client_networks is None else [ipaddress.ip_network(value, strict=False) for value in client_networks]
@@ -250,6 +272,7 @@ class Hub:
                 self.stop.wait(self.poll_interval)
 
     def _poll_connection(self, connection_id):
+        scan_digest = {}
         while not self.stop.is_set():
             with self.lock:
                 entry = self.connections.get(connection_id)
@@ -263,14 +286,19 @@ class Hub:
                 started = time.monotonic()
             try:
                 agents = bridge.list_agents(config)
+                shots = bridge.captures(config, [(agent["pane"], lines) for agent in agents for lines in (60, 0)])
                 changes = []
-                for agent in agents:
+                for agent, preview, screen in zip(agents, shots[::2], shots[1::2]):
                     if config['kind'] == 'local':
                         agent['project_key'] = self.project_identity.key(agent.get('cwd'), config['id'])
                     try:
-                        preview = bridge.capture(config, agent["pane"], 60)
-                        agent.update(self.agent_observation(config, agent, preview, bridge.capture(config, agent["pane"], 0)))
+                        for shot in (preview, screen):
+                            if isinstance(shot, bridge.BridgeError):
+                                raise shot
+                        reported = agent.get('state')
+                        agent.update(self.agent_observation(config, agent, preview, screen))
                         agent["preview"] = bridge.terminal_content(preview)[-8000:]
+                        self.tell_tmux(config, agent, reported, screen)
                     except bridge.BridgeError:
                         agent.update(preview="", state="unknown", summary="Live status unavailable", activity_confirmed=False)
                     try:
@@ -322,10 +350,56 @@ class Hub:
             with self.scan_changed:
                 self.scanned[connection_id] = started
                 self.scan_changed.notify_all()
-            self.live.wake()
+            # The live feed reads again only what this scan saw change (the state, and the
+            # previews of agents that changed); its own slower poll covers what a scan can't
+            # see (terminal text of an unchanged agent, timestamps).
+            with self.lock:
+                seen = meaningful(copy.deepcopy(self.connections.get(connection_id) or {}))
+            digest = lambda value: hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).digest()
+            agents = {agent.get('id'): digest(agent) for agent in seen.get('agents') or []}
+            # Only the connection's reachability: other fields tick (claude_usage.checked_at).
+            rest = digest([seen.get('status'), seen.get('error')])
+            last_rest, last_agents = scan_digest.get(connection_id, (None, {}))
+            if rest != last_rest or agents.keys() != last_agents.keys():
+                self.live.wake()
+            elif changed := {key for key, value in agents.items() if last_agents.get(key) != value}:
+                self.live.wake(agents=changed)
+            scan_digest[connection_id] = (rest, agents)
             if hasattr(self, 'watcher'):
                 self.watcher.wake.set()
-            wake.wait(self.poll_interval)
+            wake.wait(self.scan_interval())
+
+    def scan_interval(self):
+        """A scan a second while anyone looks: an agent's preview streamed (valerie's open
+        agent or its glances, the phone's), or an API request in the last 10 s; else QUIET_SCAN of them."""
+        with self.live.condition:
+            watched = any(count and topic[0] == 'preview' for topic, count in self.live.refs.items())
+        if watched or time.monotonic() - self.looked_at < 10:
+            return self.poll_interval
+        return self.poll_interval * QUIET_SCAN
+
+    def tell_tmux(self, connection, agent, reported, screen):
+        """What this scan saw that the window's own state in tmux (its status bar colour) misses:
+        an agent's hooks report it, but a Claude interrupt fires none, and an agent without hooks
+        (Codex, a Claude started before them) reports nothing. workbench.sh's loop scanned for
+        those every second as well, a second scan of every agent (a third of a core)."""
+        if connection['kind'] != 'local' or not agent.get('live'):
+            return
+        try:
+            self._tell_tmux(connection, agent, reported, screen)
+        except bridge.BridgeError:
+            logging.exception("Cannot update %s's state in tmux", agent.get('id'))
+
+    def _tell_tmux(self, connection, agent, reported, screen):
+        hook = agent.get('hook_pid')
+        if hook and not os.path.exists(f'/proc/{hook}'):
+            bridge.run(connection, ['set-option', '-wu', '-t', agent['pane'], '@agent-hook-pid'])
+            hook = ''
+        if hook:
+            if agent.get('runtime') == 'claude' and reported in ('running', 'waiting') and bridge.interrupted(screen):
+                bridge.set_state(connection, agent['pane'], 'interrupted', 'Interrupted')
+        elif agent.get('state') in bridge.WORKBENCH_STATES and agent['state'] != reported:
+            bridge.set_state(connection, agent['pane'], agent['state'], agent.get('summary') or agent['state'])
 
     def refresh_local(self, timeout=3):
         """Wait for scans that start after the request; never run a second poller."""
@@ -569,6 +643,11 @@ class Hub:
         observation = bridge.observation(agent, screen)
         if connection['kind'] == 'local' and agent.get('runtime') == 'claude' and agent.get('live'):
             observation = self.transcripts.observe_claude(agent, connection, observation, history=history)
+            hooks = getattr(self, 'claude_hooks', None)  # (absent on hand-built test hubs)
+            if hooks and hooks.enabled:
+                identity = self.transcripts.claude_sessions.binding(agent, connection)
+                if identity:
+                    observation = hooks.observe(identity['session'], observation, menu=bool(bridge.claude_menu(screen)))
         if connection['kind'] == 'local' and agent.get('runtime') == 'codex' and agent.get('live'):
             try:
                 if original is None:
@@ -599,6 +678,45 @@ class Hub:
             observation = {**observation, 'state': 'running', 'summary': 'Working', 'completion_confirmed': False}
         return observation
 
+    def live_steps(self, connection, agent, original, observation, text, approvals):
+        """What the logs cannot know yet: a call waiting for approval, and (opt-in) Codex's live items."""
+        messages = original.get('messages') or []
+        anchor = messages[-1]['id'] if messages else ''
+        steps = original['steps']
+        binding = original.get('binding')
+        waiting = []
+        if agent.get('runtime') == 'codex' and binding:
+            observer = getattr(self, 'codex_steps', None)
+            live = observer.read(binding) if observer and observer.enabled and agent.get('live') and self.native.available() else None
+            if live:
+                steps = codex_stream.merge(steps, live['steps'], anchor)
+                if live.get('plan') and live['plan'].get('entries'):
+                    original['plan'] = live['plan']
+                if live.get('turn_diff'):
+                    original['turn_diff'] = live['turn_diff']
+                waiting += live.get('waiting') or []
+            if approvals and approvals.get('items'):
+                waiting += self.approvals.waiting(binding['thread_id'])
+            steps = codex_stream.overlay_approvals(steps, waiting, anchor)
+        elif agent.get('runtime') == 'claude' and agent.get('live') and observation.get('state') == 'waiting':
+            # The step a permission menu is about: exactly (hooks) or the newest open call (screen).
+            exact = None
+            hooks = getattr(self, 'claude_hooks', None)
+            if hooks and hooks.enabled and connection['kind'] == 'local':
+                identity = self.transcripts.claude_sessions.binding(agent, connection)
+                exact = hooks.pending_tool(identity['session']) if identity else None
+            if exact or bridge.claude_menu(text):
+                open_steps = [step for step in steps if step['status'] == 'in_progress' and (not exact or step['id'] == exact)]
+                if open_steps:
+                    step = open_steps[-1]
+                    if step.get('_meta', {}).get('tool') == 'AskUserQuestion':
+                        step['_meta'] = {**step.get('_meta', {}), 'waiting': 'input'}
+                    else:
+                        step['status'] = 'pending_approval'
+        # The same caps as the log's own steps, after live rows joined them.
+        limit, budget = (300, 768_000) if original.get('history') else (40, 256_000)
+        original['steps'] = agent_steps.view({'steps': {step['id']: step for step in steps}}, None, limit, budget)
+
     def _local_preview(self, connection, agent, history=False, fresh=False):
         text = bridge.capture(connection, agent["pane"], 2000 if history else 150)
         try:
@@ -627,6 +745,8 @@ class Hub:
                 approvals = {'status':'unavailable', 'items':[], 'version':'unavailable'}
         if connection['kind'] == 'local':
             queue = terminal_queue.merge(queue, terminal_queue.snapshot(agent, text))
+        if 'steps' in original:
+            self.live_steps(connection, agent, original, observation, text, approvals)
         archive_source = original.pop('archive_source', None)
         if archive_source:
             # Conversation identity must not disappear while its archive index
@@ -705,6 +825,10 @@ class Hub:
             if authority["owner"] != self.mesh.node_id:
                 raise bridge.BridgeError("Supervisor changed; refresh before sending")
             peer = self.mesh.peer_for(agent_id=value.get("agent_id"), connection_id=value.get("connection_id"))
+            if not peer and value.get('type') == 'resume' and not value.get('agent_id') and value.get('host', self.mesh.node_id) != self.mesh.node_id:
+                if value['host'] not in self.mesh.peers:
+                    raise bridge.BridgeError('Unknown archive host')
+                peer = value['host']
             if peer:
                 if self.mesh.peers[peer].get('role') == 'worker':
                     result = self.deliveries.execute_once(value['command_id'], value,
@@ -774,7 +898,40 @@ class Hub:
         preview = self.local_preview(connection, current, True, fresh=True)
         return {**agent_switch.options(current, preview, self.attachments), 'host':connection['label']}
 
+    def resume_archived(self, value):
+        """Reopens an indexed Claude Code / Codex session of this host in its directory:
+        in place of `agent_id`'s process when that agent is not working (its pane and
+        window stay), else in a new agent window."""
+        host = value.get('host') or self.archives.node
+        if host != self.archives.node:
+            raise bridge.BridgeError('Resume a conversation on the host that keeps it.')
+        target = self.archive.resume_target(value.get('session'))
+        pane = ''
+        if value.get('agent_id'):
+            config, agent = self.lookup(value['agent_id'])
+            if config['kind'] != 'local':
+                raise bridge.BridgeError('This window\'s agent runs on another host than the conversation.')
+            if agent.get('state') not in ('idle', 'done'):
+                raise bridge.BridgeError('This window\'s agent is working; stop it or let it finish first.')
+            pane = bridge.verify_agent(config, agent)['pane']
+        else:
+            with self.lock:
+                entry = next((e for e in self.connections.values() if e['config'].get('kind') == 'local' and e['status'] == 'online'), None)
+            if not entry:
+                raise bridge.BridgeError('This host has no online tmux connection.')
+            config = dict(entry['config'])
+        result = bridge.resume(config, target['cwd'], target['runtime'], target['native_id'], target['title'], pane,
+                               **({'claude_settings': self.claude_hooks.settings_path()}
+                                  if target['runtime'] == 'claude' and self.claude_hooks.enabled else {}))
+        text = f'Resumed {target["runtime"]} on {config["label"]}, pane {result["pane"]}'
+        self.event('action', text, value.get('agent_id') or '')
+        return {'ok': True, 'message': text, 'replaced': bool(pane),
+                'launched': {'pane': result['pane'], 'session': result['session'], 'connection_id': config['id']}}
+
     def local_action(self, value):
+        if value.get('type') == 'resume':
+            with self.action_lock:
+                return self.resume_archived(value)
         with self.action_lock:
             kind = value.get("type")
             if kind == "launch":
@@ -783,7 +940,9 @@ class Hub:
                     if not entry or entry["status"] != "online":
                         raise bridge.BridgeError("Select an online connection.")
                     config = dict(entry["config"])
-                result = bridge.launch(config, value.get("cwd"), value.get("message"), value.get("runtime") or "codex", self.codex_model)
+                result = bridge.launch(config, value.get("cwd"), value.get("message"), value.get("runtime") or "codex", self.codex_model,
+                                       **({'claude_settings': self.claude_hooks.settings_path()}
+                                          if value.get("runtime") == "claude" and self.claude_hooks.enabled else {}))
                 text = f'Launched {value.get("runtime") or "codex"} on {config["label"]}, pane {result["pane"]}'
                 agent_id = ""
             else:
@@ -887,8 +1046,8 @@ class Hub:
                         else:
                             delivery = bridge.queue(config, agent, message)
                     else:
-                        bridge.send(config, agent, message)
-                        delivery = 'sent'
+                        # a Claude found mid-turn while sending gets it queued
+                        delivery = bridge.send(config, agent, message) or 'sent'
                     self.recovery.manual(agent_id, paused=False)
                     text = f'{"Queued for" if delivery == "queued" else "Sent to"} {agent["title"]} on {config["label"]}'
                 elif kind in ('queue_update', 'queue_delete', 'approval_respond'):
@@ -1511,6 +1670,7 @@ Unused strings are empty except instruction_source, which is current or previous
         self.native.close()
         self.codex_account.close()
         self.approvals.close()
+        getattr(self, 'codex_steps', None) and self.codex_steps.close()
         self.archive.close()
         self.wal_anchor.close()
         with self.scan_changed:
@@ -1522,8 +1682,8 @@ Unused strings are empty except instruction_source, which is current or previous
                 process.terminate()
 
     def peer_request(self, peer, method, value):
-        def snapshot_reply():
-            snapshot = self.mesh.local_export()
+        def snapshot_reply(snapshot=None):
+            snapshot = snapshot or self.mesh.local_export()
             return {'snapshot_update': self.peer_updates.response('peer-snapshot', snapshot, value.get('since', ''))} if value.get('updates') else {'snapshot': snapshot}
 
         def preview_reply():
@@ -1547,14 +1707,19 @@ Unused strings are empty except instruction_source, which is current or previous
             if method == 'worker/snapshot':
                 if value.get('refresh'):
                     self.refresh_local()
-                return {'node_id': self.mesh.node_id, **snapshot_reply()}
+                wait = value.get('wait')
+                if type(wait) in (int, float) and 0 < wait <= 120 and value.get('since'):
+                    self.mesh.hold(peer, wait)
+                snapshot = self.mesh.local_export()
+                self.mesh.sent[peer] = self.mesh.fingerprint(snapshot)
+                return {'node_id': self.mesh.node_id, **snapshot_reply(snapshot)}
             if method == 'worker/switch-info':
                 return self.switch_info(value.get('agent_id'), value.get('kind'), local=True)
             if method == 'worker/preview':
                 return preview_reply()
             if method in ('worker/image/upload', 'worker/image/read'):
                 return image_reply()
-            if method in ('worker/archive/search', 'worker/archive/conversation', 'worker/archive/research_sources', 'worker/archive/research_evidence'):
+            if method in ('worker/archive/search', 'worker/archive/sessions', 'worker/archive/conversation', 'worker/archive/research_sources', 'worker/archive/research_evidence'):
                 self.archive.start()
                 result = getattr(self.archive, method.rsplit('/', 1)[-1])(**value)
                 return self.archive_images(result) if method.endswith('/conversation') else result
@@ -1569,7 +1734,7 @@ Unused strings are empty except instruction_source, which is current or previous
             if method == 'worker/execute':
                 with self.action_lock:
                     action = value.get('action', {})
-                    if action.get('type') not in ('send', 'queue', 'queue_update', 'queue_delete', 'approval_respond', 'interrupt', 'choose', 'answer', 'next', 'edit_last', 'edit', 'keys', 'launch', 'fork', 'rename', 'model_options', 'model_set', 'handoff_start', 'account_login', 'account_cancel'):
+                    if action.get('type') not in ('send', 'queue', 'queue_update', 'queue_delete', 'approval_respond', 'interrupt', 'choose', 'answer', 'next', 'edit_last', 'edit', 'keys', 'launch', 'fork', 'resume', 'rename', 'model_options', 'model_set', 'handoff_start', 'account_login', 'account_cancel'):
                         raise bridge.BridgeError('Unsupported worker command')
                     return self.mesh.execute_once(action.get('command_id'), action, lambda: self.local_action(action))
             raise bridge.BridgeError('Worker nodes expose local observations and commands only')
@@ -1579,14 +1744,19 @@ Unused strings are empty except instruction_source, which is current or previous
             return image_reply()
         if method == 'switch-info':
             return self.switch_info(value.get('agent_id'), value.get('kind'), local=True)
-        if method in ('archive/search', 'archive/conversation', 'archive/research_sources', 'archive/research_evidence'):
+        if method in ('archive/search', 'archive/sessions', 'archive/conversation', 'archive/research_sources', 'archive/research_evidence'):
             self.archive.start()
             result = getattr(self.archive, method.rsplit('/', 1)[-1])(**value)
             return self.archive_images(result) if method.endswith('/conversation') else result
         if method == "sync":
             if value.get('refresh'):
                 self.refresh_local()
-            return {"node_id": self.mesh.node_id, "events": self.mesh.export(value.get("have", {})), **snapshot_reply()}
+            wait = value.get('wait')
+            if type(wait) in (int, float) and 0 < wait <= 120 and value.get('since'):
+                self.mesh.hold(peer, wait, value.get('have', {}))
+            snapshot = self.mesh.local_export()
+            self.mesh.sent[peer] = self.mesh.fingerprint(snapshot)
+            return {"node_id": self.mesh.node_id, "events": self.mesh.export(value.get("have", {})), **snapshot_reply(snapshot)}
         if method == "refresh":
             self.mesh.sync(peer)
             return {"ok": True}
@@ -1619,7 +1789,7 @@ Unused strings are empty except instruction_source, which is current or previous
                 if value.get("authority") != authority or peer != authority["owner"]:
                     raise bridge.BridgeError("Stale supervisor authority; command rejected")
                 action = value.get("action", {})
-                if action.get("type") not in ("send", "queue", 'queue_update', 'queue_delete', 'approval_respond', "interrupt", 'choose', 'answer', 'next', 'edit_last', 'edit', 'keys', "launch", "fork", "rename", 'model_options', 'model_set', 'handoff_start', 'account_login', 'account_cancel'):
+                if action.get("type") not in ("send", "queue", 'queue_update', 'queue_delete', 'approval_respond', "interrupt", 'choose', 'answer', 'next', 'edit_last', 'edit', 'keys', "launch", "fork", "resume", "rename", 'model_options', 'model_set', 'handoff_start', 'account_login', 'account_cancel'):
                     raise bridge.BridgeError("Unsupported peer command")
                 return self.mesh.execute_once(action.get("command_id"), action, lambda: self.local_action(action))
         raise bridge.BridgeError("Unknown peer operation")
@@ -1633,7 +1803,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.hub
 
     def json(self, value, status=200):
-        if self.command == 'POST' and self.path != '/api/continuity' and status < 400 and hasattr(self.hub, 'live'):
+        if (self.command == 'POST' and urlparse(self.path).path not in QUIET_POSTS and status < 400
+                and not self.path.startswith('/peer/worker/archive/') and hasattr(self.hub, 'live')):
             self.hub.live.wake()
         content = json.dumps(value).encode()
         self.send_response(status)
@@ -1656,6 +1827,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({'error': 'This device is not permitted to access this hub'}, 403)
         if not self.valid_host():
             return self.json({"error": "Unknown host"}, 403)
+        if (where := urlparse(self.path).path).startswith('/api/') and where not in QUIET_POSTS:
+            self.hub.looked_at = time.monotonic()  # someone at a screen: scans go back to every second
         path = urlparse(self.path)
         try:
             if path.path == '/api/agent-switch':
@@ -1698,6 +1871,9 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise bridge.BridgeError('Invalid search cursor')
                 return self.json(self.hub.archives.search({'query': query.get('q', [''])[0], 'host': query.get('host', [''])[0], 'files': query.get('files') == ['1'], 'before': before}))
+            if path.path == '/api/archive/sessions':
+                query = parse_qs(path.query)
+                return self.json(self.hub.archives.sessions({'project': query.get('project', [''])[0], 'host': query.get('host', [''])[0]}))
             if path.path == '/api/archive/conversation':
                 query = parse_qs(path.query)
                 try:
@@ -1734,8 +1910,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('X-Accel-Buffering', 'no')
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.end_headers()
-                self.wfile.write(b'retry: 1000\n\n')
-                self.wfile.flush()
+                # a client that closes right after connecting (valerie resubscribing)
+                # is normal: don't log a traceback for it
+                try:
+                    self.wfile.write(b'retry: 1000\n\n')
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
                 with self.hub.live.subscribe(agent_id, query.get('history', ['1']) == ['1'], previews) as topics:
                     try:
                         for event in self.hub.live.stream(topics, self.headers.get('Last-Event-ID', '')):
@@ -1856,6 +2037,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({'error': 'This device is not permitted to access this hub'}, 403)
         if not self.valid_host():
             return self.json({"error": "Unknown host"}, 403)
+        if (where := urlparse(self.path).path).startswith('/api/') and where not in QUIET_POSTS:
+            self.hub.looked_at = time.monotonic()  # someone at a screen: scans go back to every second
         path = urlparse(self.path).path
         if path.startswith("/peer/"):
             if not self.hub.mesh:
@@ -2093,6 +2276,9 @@ def sample_stacks(seconds=30, every=0.01):
 
 def main():
     import signal
+    # The GIL changes hands every 20 ms rather than 5 when threads compete: each handover wakes a
+    # thread, and the hub's were a few hundred wake-ups a second while previews streamed.
+    sys.setswitchinterval(0.02)
     signal.signal(signal.SIGUSR1, lambda *_: threading.Thread(target=sample_stacks, name='hub-profile', daemon=True).start())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")

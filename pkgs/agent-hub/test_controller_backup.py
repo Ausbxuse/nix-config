@@ -61,6 +61,8 @@ class ControllerBackupTests(unittest.TestCase):
             self.assertEqual(self.config_path.read_bytes(), original_config)
             destination = self.root / 'staged'
             backup.restore(self.bundle, destination, 'trusted')
+        # Checked before a hub opens the restored state: a running hub holds its WAL open.
+        self.assertFalse((destination / 'state/hub.sqlite-wal').exists())
         self.assertEqual(manifest['node_id'], 'trusted')
         config = read_config(destination / 'config/node.json')
         self.assertEqual(config['supervisor_owner'], 'worker', 'keep bootstrap identity; ownership lives in the journal')
@@ -76,7 +78,6 @@ class ControllerBackupTests(unittest.TestCase):
         for root in (self.bundle, destination):
             for path in (root, *root.rglob('*')):
                 self.assertEqual(path.stat().st_mode & 0o077, 0, str(path))
-        self.assertFalse((destination / 'state/hub.sqlite-wal').exists())
 
     def test_incomplete_execution_remains_uncertain_after_backup_and_restore(self):
         pending = {**self.request, 'command_id': 'web-backup-pending-001'}

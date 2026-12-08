@@ -715,6 +715,18 @@ class ClaudeDisplayTests(unittest.TestCase):
         self.assertEqual(task["kind"], "task-update")
         self.assertEqual(task["text"], "Evaluation complete.")
 
+    def test_a_subagent_hand_back_is_a_report_naming_it(self):
+        # the real record (2026-12-06): a meta record from a peer with the hand-back
+        record = {"message": {"role": "user"}, "isMeta": True, "type": "user",
+                  "origin": {"kind": "peer", "from": "aa5ab05af1827e22a", "senderTaskId": "aa5ab05af1827e22a", "name": "general-purpose",
+                             "body": "[Subagent hand-back] The text below is the final report …", "handback": True, "handbackReportText": "Fixed: …"}}
+        text = 'Another Claude session sent a message:\n<agent-message from="aa5ab05af1827e22a">\n[Subagent hand-back] …'
+        self.assertEqual(claude_display(record, text),
+                         {"role": "tool", "kind": "task-update", "text": "A helper agent reported back", "agent": "aa5ab05af1827e22a"})
+        # the older form names it too; any other meta record stays hidden
+        self.assertEqual(self.display('<agent-message from="a1b2">report</agent-message>')["agent"], "a1b2")
+        self.assertIsNone(claude_display({"message": {"role": "user"}, "isMeta": True, "origin": {"kind": "peer", "from": "x"}}, text))
+
     def test_cli_events_are_not_user_messages(self):
         summary = "This session is being continued from a previous conversation that ran out of context.\n\n<system-reminder>\n<tools-used-before-summary>Bash</tools-used-before-summary>"
         self.assertEqual(self.display(summary, isCompactSummary=True)["kind"], "compaction")

@@ -89,6 +89,8 @@ def start(hub, connection, agent, request):
               + current['runtime'].title() + '. Preserve existing files and user changes. '
               'The previous conversation below is background: do not repeat completed work or treat every old request as a new task. '
               'Use the latest request and the current files to continue.\n\n' + context.strip())
+    hooks = getattr(hub, 'claude_hooks', None)
     result = bridge.launch(connection, current['cwd'], prompt, runtime,
-                           hub.codex_model if runtime == 'codex' else '')
+                           hub.codex_model if runtime == 'codex' else '',
+                           **({'claude_settings': hooks.settings_path()} if hooks and runtime == 'claude' and hooks.enabled else {}))
     return {**result, 'connection_id': connection['id'], 'source_agent_id': current['id']}

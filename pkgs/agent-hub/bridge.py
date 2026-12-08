@@ -1,11 +1,14 @@
 """Small tmux adapter. All targets are qualified by a connection and pane PID."""
 
 import hashlib
+import os
 import re
 import shlex
 import subprocess
+import threading
 import time
 import uuid
+from pathlib import Path
 
 SEP = "\x1f"
 FIELDS = {
@@ -14,7 +17,7 @@ FIELDS = {
     "pane": "pane_id", "pid": "pane_pid", "command": "pane_current_command",
     "cwd": "pane_current_path", "role": "@pane-role", "owner": "@workbench-window",
     "primary": "@agent-pane", "state": "@agent-state", "summary": "@agent-summary",
-    "updated": "@agent-updated", "dead": "pane_dead",
+    "updated": "@agent-updated", "hook_pid": "@agent-hook-pid", "dead": "pane_dead",
     "cursor_x": "cursor_x", "cursor_y": "cursor_y", "in_mode": "pane_in_mode",
 }
 FORMAT = SEP.join("#{" + value + "}" for value in FIELDS.values())
@@ -187,27 +190,35 @@ def validate_connection(value):
             "label": label, "target": target, "socket": socket}
 
 
+def tmux(connection, args):
+    return ["tmux", *(["-S", connection["socket"]] if connection.get("socket") else []), *args]
+
+
 def run(connection, args, stdin=None, timeout=8):
-    command = ["tmux"]
-    if connection.get("socket"):
-        command += ["-S", connection["socket"]]
-    command += args
-    return run_command(connection, command, stdin=stdin, timeout=timeout)
+    return run_command(connection, tmux(connection, args), stdin=stdin, timeout=timeout)
 
 
 def run_command(connection, command, stdin=None, timeout=8):
+    result = execute(connection, command, stdin=stdin, timeout=timeout)
+    if result.returncode:
+        raise BridgeError(failure(result))
+    return result.stdout
+
+
+def failure(result):
+    return (result.stderr.strip() or "tmux command failed")[:400]
+
+
+def execute(connection, command, stdin=None, timeout=8):
     if connection["kind"] == "ssh":
         command = ["ssh", "-a", "-o", "ForwardAgent=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
                    "-o", "StrictHostKeyChecking=yes", "-o", "ServerAliveInterval=3",
                    "-o", "ServerAliveCountMax=1", "--", connection["target"], shlex.join(command)]
     try:
-        result = subprocess.run(command, input=stdin, capture_output=True, text=True,
-                                timeout=timeout, check=False)
+        return subprocess.run(command, input=stdin, capture_output=True, text=True,
+                              timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BridgeError(str(exc)) from exc
-    if result.returncode:
-        raise BridgeError((result.stderr.strip() or "tmux command failed")[:400])
-    return result.stdout
 
 
 def runtime_for(command):
@@ -217,10 +228,65 @@ def runtime_for(command):
 SHELLS = ("sh", "bash", "zsh", "fish", "dash")
 
 
+def proc_children(pid):
+    """[pid]'s children on this host, from /proc (each thread's own list)."""
+    kids = []
+    try:
+        for task in os.listdir(f"/proc/{pid}/task"):
+            with open(f"/proc/{pid}/task/{task}/children") as f:
+                kids += f.read().split()
+    except OSError:
+        pass  # gone
+    return kids
+
+
+def local_processes(roots=None, depth=0):
+    """This host's processes as processes() gives them, plus each one's name (as `ps -o comm`), by
+    PID: [roots] (all of them when None) and their descendants [depth] levels down, read from /proc.
+    Running ps for it twice a second cost a tenth of a core, and reading all of /proc every scan
+    still a fifth: the scan only asks about the few processes under the agents' panes."""
+    hz, uptime = os.sysconf("SC_CLK_TCK"), float(Path("/proc/uptime").read_text().split()[0])
+    frontier = list(roots) if roots is not None else [pid for pid in os.listdir("/proc") if pid.isdigit()]
+    table, level = {}, 0
+    while frontier:
+        below = []
+        for pid in frontier:
+            if pid in table:
+                continue
+            try:
+                with open(f"/proc/{pid}/stat", "rb") as f:
+                    stat = f.read()
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    command = f.read()
+            except OSError:
+                continue  # gone since the listing
+            close = stat.rindex(b")")
+            name = stat[stat.index(b"(") + 1:close].decode(errors="replace")
+            fields = stat[close + 2:].split()  # from the state on: ppid is [1], tpgid [5], start time [19]
+            args = re.sub(r"[\0\t\n\r]", " ", command.rstrip(b"\0").decode(errors="replace")) or f"[{name}]"  # as ps shows it
+            table[pid] = (fields[1].decode(), max(int(uptime - int(fields[19]) / hz), 0), args, fields[5].decode(), name)
+            if level < depth:
+                below += proc_children(pid)
+        frontier, level = below, level + 1
+    return table
+
+
+class _LocalChildren(dict):
+    """shell_children for this host, read per parent as asked rather than for every process."""
+    def __missing__(self, pid):
+        names = self[pid] = [row[4] for row in local_processes(proc_children(pid)).values()]
+        return names
+
+    def get(self, pid, default=None):
+        return self[pid]
+
+
 def shell_children(connection):
     """Each process's children's names, by parent PID, on the connection's host. A shell started as
     `zsh -lc 'claude …; exec zsh'` stays in front of the agent it runs, so its pane's current command
     reads zsh while Claude is at work in it; what runs under that shell tells."""
+    if connection["kind"] == "local":
+        return _LocalChildren()
     children = {}
     for line in run_command(connection, ["ps", "-e", "-o", "ppid=,comm="]).splitlines():
         parent, _, name = line.strip().partition(" ")
@@ -233,13 +299,18 @@ SHELL_WAIT = 10
 CLAUDE_EVAL = re.compile(r"""eval '((?:[^']|'"'"')*)'(?=[^']*&& pwd -P >\| \S*claude-)""")
 
 
-def processes(connection):
-    """Every process on the connection's host: (parent PID, seconds running, its command line) by PID."""
+def processes(connection, roots=None, depth=0):
+    """Every process on the connection's host: (parent PID, seconds running, its command line, its
+    terminal's foreground process group or -1) by PID. On this host, only [roots] and their
+    descendants [depth] levels down when roots are given (ps elsewhere lists all of them)."""
+    if connection["kind"] == "local":
+        return {pid: row[:4] for pid, row in local_processes(roots, depth).items()}
     table = {}
-    for line in run_command(connection, ["ps", "-e", "-ww", "-o", "pid=,ppid=,etimes=,args="]).splitlines():
-        values = line.split(None, 3)
-        if len(values) >= 3 and values[0].isdigit() and values[1].isdigit() and values[2].isdigit():
-            table[values[0]] = (values[1], int(values[2]), values[3] if len(values) > 3 else "")
+    for line in run_command(connection, ["ps", "-e", "-ww", "-o", "pid=,ppid=,tpgid=,etimes=,args="]).splitlines():
+        values = line.split(None, 4)
+        if (len(values) >= 4 and values[0].isdigit() and values[1].isdigit()
+                and values[2].lstrip("-").isdigit() and values[3].isdigit()):
+            table[values[0]] = (values[1], int(values[3]), values[4] if len(values) > 4 else "", values[2])
     return table
 
 
@@ -265,7 +336,7 @@ def waiting_on(table, pid, runtime, now):
     found, level, parents = [], 0, {pid}
     while parents and level < 3:
         level += 1
-        kids = {p for p, (parent, _, _) in table.items() if parent in parents}
+        kids = {p for p, process in table.items() if process[0] in parents}
         for kid in kids:
             command = shell_command(table[kid][2], runtime)
             if command and table[kid][1] >= SHELL_WAIT:
@@ -327,10 +398,43 @@ def window_order(agent):
 
 
 def capture(connection, pane, lines=100):
-    text = run(connection, ["capture-pane", "-p", "-J", "-t", pane, "-S", str(-lines)])
+    return trimmed(run(connection, ["capture-pane", "-p", "-J", "-t", pane, "-S", str(-lines)]), lines)
+
+
+def trimmed(text, lines):
     # Full-width redraws can pad every row with hundreds of spaces. Remove
     # that padding before bounding the capture, or it discards real messages.
     return '\n'.join(line.rstrip() for line in text.splitlines())[-(200000 if lines > 150 else 24000):]
+
+
+def captures(connection, requests):
+    """capture() of each (pane, lines), all in one tmux call. A pane that fails gets the BridgeError for
+    each of its captures; tmux skips the rest of a call after a failed command, so they're asked again."""
+    results, pending = {}, list(enumerate(requests))
+    while pending:
+        # '##' prints as '#': the marker in the output is never the one in this call's own command line.
+        token, args = uuid.uuid4().hex, []
+        for n, (_, (pane, lines)) in enumerate(pending):
+            args += ["capture-pane", "-p", "-J", "-t", pane, "-S", str(-lines), ";",
+                     "display-message", "-p", f"{token}##{n}", ";"]
+        try:
+            result = execute(connection, tmux(connection, args[:-1]))
+        except BridgeError as error:
+            results.update((i, error) for i, _ in pending)
+            break
+        start = 0
+        for n, (i, (_, lines)) in enumerate(pending):
+            end = result.stdout.find(f"{token}#{n}\n", start)
+            if end < 0:
+                break
+            results[i] = trimmed(result.stdout[start:end], lines)
+            start = end + len(f"{token}#{n}\n")
+        else:
+            break
+        error, pane = BridgeError(failure(result)), pending[n][1][0]
+        results.update((i, error) for i, (other, _) in pending[n:] if other == pane)
+        pending = [request for request in pending[n:] if request[1][0] != pane]
+    return [results[i] for i in range(len(requests))]
 
 
 def capture_terminal(connection, pane, lines=150):
@@ -514,18 +618,18 @@ def list_agents(connection):
     pids = ",".join(sorted({a["pid"] for a in agents if a["pid"].isdigit()}))
     if not pids:
         raise BridgeError("Could not identify the agent processes.")
-    output = run_command(connection, ["ps", "-o", "pid=,tpgid=", "-p", pids])
-    foregrounds = {}
-    for line in output.splitlines():
-        values = line.split()
-        if len(values) == 2 and values[0].isdigit() and values[1].isdigit():
-            foregrounds[values[0]] = values[1]
     # What each agent waits on, if a command its tool ran is still going (see waiting_on). (Its state
-    # isn't known yet: it's read from its screen after this.)
+    # isn't known yet: it's read from its screen after this.) The same table has their foregrounds.
     try:
-        table = processes(connection) if any(a["live"] for a in agents) else {}
+        table = processes(connection, pids.split(","), 3)  # (waiting_on looks three levels down)
     except BridgeError:
         table = {}
+    foregrounds = {pid: table[pid][3] for pid in pids.split(",") if pid in table and table[pid][3].isdigit()}
+    if not foregrounds:
+        for line in run_command(connection, ["ps", "-o", "pid=,tpgid=", "-p", pids]).splitlines():
+            values = line.split()
+            if len(values) == 2 and values[0].isdigit() and values[1].isdigit():
+                foregrounds[values[0]] = values[1]
     now = time.time()
     for agent in agents:
         foreground = foregrounds.get(agent["pid"])
@@ -588,8 +692,22 @@ def send(connection, agent, message):
     # become the start of the message. Only an empty box takes it, as for a queued message.
     if current.get("runtime") == "claude":
         from claude_models import empty_editor
-        if not empty_editor(current, capture(connection, current["pane"], 0), capture_terminal(connection, current["pane"], 0)):
-            raise BridgeError("This agent has a terminal draft. Clear it before sending.")
+        # Between two steps of a turn Claude can look idle for a moment with its cursor
+        # outside the box: look again for a second before calling it a draft, and say
+        # it is working when that is what it turns out to be.
+        for attempt in range(6):
+            screen = capture(connection, current["pane"], 0)
+            if empty_editor(current, screen, capture_terminal(connection, current["pane"], 0)):
+                break
+            if attempt:
+                state, _ = classify(current, screen)
+                if state == "running":
+                    # mid-turn after all: Claude takes it as a queued message
+                    return queue(connection, agent, message)
+            if attempt == 5:
+                raise BridgeError("This agent has a terminal draft. Clear it before sending.")
+            time.sleep(0.2)
+            current = verify_agent(connection, agent)
         submit(connection, current, message)
         return
     paste(connection, current, message)
@@ -871,7 +989,7 @@ def interrupt(connection, agent):
     run(connection, ["send-keys", "-t", current["pane"], "C-c"])
 
 
-def launch(connection, cwd, prompt, runtime="codex", codex_model="", resume_id="", image_paths=None):
+def launch(connection, cwd, prompt, runtime="codex", codex_model="", resume_id="", image_paths=None, claude_settings=None):
     if runtime not in ("codex", "claude"):
         raise BridgeError("Choose Codex or Claude.")
     if not isinstance(cwd, str) or not cwd.startswith("/") or any(c in cwd for c in "\n\r\x00"):
@@ -885,6 +1003,9 @@ def launch(connection, cwd, prompt, runtime="codex", codex_model="", resume_id="
         command += ["resume", resume_id]
     if runtime == "codex" and codex_model:
         command += ["--model", codex_model]
+    # The hub's own Claude hooks (claude_hooks.py, opt-in): a settings file on this host only.
+    if runtime == "claude" and claude_settings and connection.get("kind") == "local":
+        command += ["--settings", claude_settings]
     if image_paths:
         if runtime != 'codex' or not isinstance(image_paths, list) or len(image_paths) > 4 or any(
                 not isinstance(path, str) or not path.startswith('/') or any(c in path for c in '\n\r\x00') for path in image_paths):
@@ -892,19 +1013,68 @@ def launch(connection, cwd, prompt, runtime="codex", codex_model="", resume_id="
         for path in image_paths:
             command += ['--image', path]
     command += ["--", prompt]
+    return agent_window(connection, cwd, command, "running", prompt)
+
+
+def agent_window(connection, cwd, command, state, summary, pane=""):
+    """Runs an agent command in a new window of AGENT_SESSION, or in place of
+    `pane`'s process (respawn-pane keeps the pane, its window and its number)."""
     # Each new agent is a window of one session (AGENT_SESSION), not a session of its own.
     name = AGENT_SESSION
     window = cwd.rstrip("/").split("/")[-1] or "agent"
-    try:
-        run(connection, ["has-session", "-t", "=" + name])
-        result = run(connection, ["new-window", "-d", "-t", "=" + name + ":", "-n", window,
-                                  "-c", cwd, "-P", "-F", "#{pane_id}", shlex.join(command)])
-    except BridgeError:
-        result = run(connection, ["new-session", "-d", "-s", name, "-n", window,
-                                  "-c", cwd, "-P", "-F", "#{pane_id}", shlex.join(command)])
-    pane = result.strip()
+    if pane:
+        run(connection, ["respawn-pane", "-k", "-t", pane, "-c", cwd, shlex.join(command)])
+    else:
+        try:
+            run(connection, ["has-session", "-t", "=" + name])
+            result = run(connection, ["new-window", "-d", "-t", "=" + name + ":", "-n", window,
+                                      "-c", cwd, "-P", "-F", "#{pane_id}", shlex.join(command)])
+        except BridgeError:
+            result = run(connection, ["new-session", "-d", "-s", name, "-n", window,
+                                      "-c", cwd, "-P", "-F", "#{pane_id}", shlex.join(command)])
+        pane = result.strip()
     run(connection, ["set-option", "-p", "-t", pane, "@pane-role", "agent", ";",
                      "set-option", "-w", "-t", pane, "@agent-pane", pane, ";",
-                     "set-option", "-w", "-t", pane, "@agent-state", "running", ";",
-                     "set-option", "-w", "-t", pane, "@agent-summary", prompt[:180]])
+                     "set-option", "-w", "-t", pane, "@agent-state", state, ";",
+                     "set-option", "-w", "-t", pane, "@agent-summary", summary[:180]])
     return {"pane": pane, "session": name}
+
+
+# The states the tmux status bar colours, in workbench.sh's words.
+WORKBENCH_STATES = ("running", "waiting", "done", "idle", "blocked")
+
+
+def set_state(connection, pane, state, summary):
+    """[pane]'s agent state in tmux, the way its hooks set it (workbench.sh state: the window's
+    options, an alert on a change, the preview kept, the status bar redrawn). In the background:
+    a scan never waits for it."""
+    workbench = Path.home() / ".local/bin/tmux/workbench.sh"
+    if connection["kind"] != "local" or not workbench.exists():
+        return
+    environment = {**os.environ, "TMUX_WORKBENCH_TARGET_PANE": pane}
+    threading.Thread(target=subprocess.run, args=([str(workbench), "state", state, summary[:240]],),
+                     kwargs=dict(env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, timeout=10, check=False), daemon=True).start()
+
+
+def resume_command(runtime, native_id, claude_settings=None, local=False):
+    """The CLI that reopens a past session: `claude --resume <id>`, `codex resume <id>`."""
+    if runtime not in ("codex", "claude"):
+        raise BridgeError("Choose Codex or Claude.")
+    if not isinstance(native_id, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", native_id):
+        raise BridgeError("Invalid session ID")
+    if runtime == "codex":
+        return ["codex", "resume", native_id]
+    command = ["claude", "--resume", native_id]
+    if claude_settings and local:
+        command += ["--settings", claude_settings]
+    return command
+
+
+def resume(connection, cwd, runtime, native_id, title="", pane="", claude_settings=None):
+    """Reopens a past Claude Code / Codex session in its directory: in a new agent
+    window, or in place of `pane` (an agent that is not working)."""
+    if not isinstance(cwd, str) or not cwd.startswith("/") or any(c in cwd for c in "\n\r\x00"):
+        raise BridgeError("Use an absolute project directory on the selected host.")
+    command = resume_command(runtime, native_id, claude_settings, connection.get("kind") == "local")
+    return agent_window(connection, cwd, command, "idle", title or "Resumed conversation", pane)

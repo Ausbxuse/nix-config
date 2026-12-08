@@ -100,7 +100,7 @@ The destination opens before the saved notice loads. A later manual selection
 takes precedence over a slow notification lookup.
 
 The supervisor uses each host's app-managed Codex CLI. Configure `codex_binary`
-as `/home/USER/.codex/packages/app-server-daemon/current/bin/codex`, retaining the
+as `$CODEX_HOME/packages/app-server-daemon/current/bin/codex`, retaining the
 `current` symlink rather than resolving it to a release directory. Codex updates
 remove old releases; pinning one made ARIA and its usage reader unavailable.
 The older 0.153.0 CLI on PATH rejected the selected supervisor model. Check the
@@ -309,6 +309,17 @@ messages have explicit part controls. Share links retain the source, message and
 part; the view has no send, queue or fork controls. Files and video are read from
 the host and project recorded for that message, even after its window has closed.
 The files themselves remain at their original paths.
+
+**Past sessions** (valerie's history picker): `GET /api/archive/sessions?project=DIR&host=NODE`
+lists indexed sessions newest first, one row per native session (a resumed Codex thread's
+newest log), only those under `DIR` when given: `session`, `key` (`host:session`),
+`native_id`, `runtime`, `cwd`, `title`, `prompt`, `started`, `updated`, `messages`, `host`,
+`host_label`, `agent_id` (the live agent bound to it, if any); unreachable hosts are listed in
+`unavailable`. The action `{"type": "resume", "session": ID, "host": NODE, "agent_id": ...}`
+runs `claude --resume <id>` or `codex resume <id>` in the session's directory on the host
+that keeps it: in place of `agent_id`'s process when that agent is idle or done (its pane,
+window and number stay; a working agent is refused), else in a new agent window. Removed
+logs can still be read but not resumed.
 
 **Research** in the agent drawer or workspace menu keeps a project timeline of
 research progress, lessons, papers and examples from completed visible responses.
@@ -1160,6 +1171,116 @@ original formatting; Raw output remains available.
 Regenerate checked-in browser assets using `npm ci --ignore-scripts && npm run
 build` inside this directory. Nix deploys these assets without npm or network
 dependencies at runtime. Dependency licenses are under `static/vendor/licenses`.
+
+## Steps: structured tool calls (SCHEMA)
+
+Previews (`/api/preview`, the `/api/live` preview topic, and peer previews) carry the
+agent's tool calls as data, read from the agent's own records instead of its screen.
+The fields are additive: `messages`, `screen`, `observation` and every other field are
+unchanged, and clients that ignore `steps` see exactly what they saw before.
+
+```jsonc
+{
+  "source": "original", "messages": [ … ],          // as before
+  "steps": [                                         // oldest first; its own cap (below)
+    {
+      "id": "toolu_01W8…",           // = toolCallId; Claude tool_use.id, Codex call_id / item id
+      "toolCallId": "toolu_01W8…",
+      "title": "Edit /path/to/file.nix",
+      "kind": "edit",                // read|edit|delete|move|search|execute|think|fetch|other
+      "status": "completed",         // pending|in_progress|completed|failed  (ACP)
+                                     //  + pending_approval|denied|cancelled  (this hub)
+      "locations": [{"path": "/path/to/file.nix", "line": 283}],
+      "content": [                   // ACP ToolCallContent
+        {"type": "diff", "path": "…", "oldText": "…" /* null: new file */, "newText": "…",
+         "patch": "--- a/…\n+++ b/…\n@@ -283,3 +283,7 @@\n…",  // unified (ACP v2 Diff.patch)
+         "line": 283, "truncated": true /* only when cut */},
+        {"type": "content", "content": {"type": "text", "text": "head…\n… 40 more lines\n…tail"}}
+      ],
+      "rawInput": {"file_path": "…"},  // bounded to ~2 KB
+      "after": "3f1c…",              // id of the prose message this call follows ('' = before all)
+      "created": "2026-11-30T01:00:00Z", "updated": "…",
+      "turnId": "…",                 // Codex app-server only
+      "_meta": {"tool": "Edit", "source": "claude", "added": 4, "removed": 0,
+                "lines": 7, "exit": 0, "denial": "user|rule|classifier|interrupted",
+                "waiting": "input", "background": true, "durationMs": 120}
+    }
+  ],
+  "plan": {"entries": [{"content": "Write tests", "status": "in_progress", "activeForm": "Writing tests"}],
+           "source": "claude|codex", "updated": "…", "explanation": "…"},   // only when the agent has one
+  "turn_diff": {"turnId": "…", "patch": "diff --git …", "added": 2, "removed": 0},  // Codex live observer only
+  "turns": [                         // oldest first; only turns whose prompt the preview shows
+    {"id": "…",                      // Claude: the prompt record's uuid; Codex: turn_id
+     "user": "3f1c…",                // id of the user message that opened it (in `messages`)
+     "started": "…", "updated": "…",
+     "thinkingMs": 12400,            // absent until known
+     "thinkingFrom": "blocks",       // blocks: the waits before Claude's thinking blocks, summed;
+                                     // first_output: turn start to its first text or tool call
+     "usage": {"input": 10, "output": 400, "cacheRead": 81500, "cacheWrite": 1200, "reasoning": 0},
+                                     // summed over the turn's model calls; zero cache/reasoning omitted
+     "calls": 2}                     // model calls counted
+  ]
+}
+```
+
+Rules:
+
+- **One row per call, patched in place by `id`.** A call is `in_progress` from its
+  request until its result arrives; the result patches the same row (ACP
+  `tool_call_update`: given fields replace, `_meta` merges, a result without diffs keeps
+  the diffs the call was announced with, a final status is never reopened). On the
+  wire this is the existing update packet: `["set", ["steps", 37, "status"], "completed"]`.
+- **Ordering with prose:** `after` is the id of the last message before the call, so a
+  client interleaves `steps` with `messages`. A preview that stops at its matched
+  message (screen-matched sessions) only includes steps anchored at messages it shows.
+- **Caps:** live previews keep the newest 40 steps (≤256 KB), history previews 300
+  (≤768 KB, inside the 4 MB peer-response limit), independently of the 200-message prose window; output is clipped to 6 head +
+  6 tail lines / 4,000 characters, each diff side and patch to 16,000 characters.
+- **Turns:** Claude's usage is `message.usage` once per `message.id` (a message logged as
+  several records repeats it); Codex's is each `token_count` event's `last_token_usage`
+  (a repeated total is skipped; `cached_input_tokens` is split out of `input`). Codex
+  logs no reasoning timing, so its thinking time is always `first_output`. Clients that
+  ignore `turns` see nothing new.
+- **Approval is a state of the row:** `pending_approval` (waiting for the user),
+  `denied` (with `_meta.denial`: `user` rejected it, a permission `rule`, or the auto-mode
+  `classifier`), `cancelled` (interrupted). A Codex approval request's `itemId` names
+  its row exactly; a Claude permission menu marks the newest open call (or, with hooks,
+  exactly the call whose PreToolUse matches the PermissionRequest). An AskUserQuestion
+  row gets `_meta.waiting: "input"` instead.
+
+Sources:
+
+| Agent | Steps from | Plan from |
+|---|---|---|
+| Claude | `~/.claude/projects/*/<session>.jsonl`: `tool_use` ↔ `tool_result` by id; `toolUseResult.structuredPatch` (Edit/Write), `bashEditDiff`, `stdout/stderr`, `returnCodeInterpretation`; denial texts | `TodoWrite` |
+| Codex (default) | the rollout `rollout-*.jsonl`, or `rollout-*.jsonl.zst` when only the compressed file is left: current `item_completed` (`CommandExecution` with Codex's own `parsed_cmd`, `FileChange`, `McpToolCall`, web search, image view, collab agents) and the older `function_call` / `custom_tool_call` + `exec_command_end` / `patch_apply_end` / `function_call_output` records | `update_plan` calls, and `tools.update_plan(...)` inside code-mode `exec` scripts |
+| Codex (opt-in live) | the TUI's own app-server thread: `item/started|completed`, approval requests | `turn/plan/updated`; `turn/diff/updated` → `turn_diff` |
+
+Opt-in switches (default off; nothing changes until set, e.g. in the service's environment):
+
+- `AGENT_HUB_CODEX_STEPS=app-server` (or `"codex_steps": "app-server"` in the node
+  config): join each live Codex TUI's thread on the shared app-server daemon as a
+  read-only observer (`codex_stream.py`): `thread/resume` only for loaded threads, no
+  settings, no replies to server requests, token deltas opted out, closed after 30 s
+  without a reader. Rows appear while they run instead of when the rollout records
+  them. Verified on a private `codex app-server` (see `test_steps.py`); not yet on a TUI.
+- `AGENT_HUB_CLAUDE_HOOKS=1` (or `"claude_hooks": true`): Claude agents the hub
+  launches get `--settings <state>/claude-hooks/settings.json` with async command hooks
+  (SessionStart, UserPromptSubmit, PreToolUse, PermissionRequest, PostToolUse,
+  PostToolUseFailure, Notification, Stop, SessionEnd) that append a few fields per event
+  (no prompt or tool text) to `<state>/claude-hooks/<session>.jsonl`. The hub then takes
+  running / waiting / done / idle from the newest event for 2 minutes (agent-deck's
+  precedence) before the screen classifier decides again; a menu on screen and a visible
+  spinner always win, and the screen still supplies the menu's text and options.
+  Agents started before the switch, or outside the hub, keep screen detection.
+
+Fixtures (`fixtures/steps/`): redacted slices of real Claude and Codex logs (every
+word replaced by a same-length placeholder; tool names, harness boilerplate, diff signs
+and numbers kept; made with valerie's `spikes/agent-ui/fixtures/redact.py`, extended for
+`item_completed`), a rollout and the recorded app-server protocol from a private
+`codex app-server` driven by `mock_responses.py` (a scripted model; no account, no
+network model calls). `AGENT_HUB_TEST_CODEX=1` also runs the observer against a live
+private app-server.
 
 ## Supervisor language
 

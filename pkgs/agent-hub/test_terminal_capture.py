@@ -33,12 +33,13 @@ class TerminalCaptureTests(unittest.TestCase):
                         patch.object(hub, 'agent_observation', return_value={}), \
                         patch.object(hub, 'session_hints', return_value=[]), \
                         patch.object(bridge, 'capture_terminal', return_value='\x1b[31mplain') as raw, \
+                        patch.object(bridge, 'pane_size', return_value=[80, 24]), \
                         patch.object(bridge, 'terminal_theme', return_value='light') as theme:
                     self.assertNotIn('terminal', hub.local_preview(connection, agent, True))
                     raw.assert_not_called()
                     value = hub.local_preview(connection, agent, True, True)
                     self.assertEqual(value['text'], 'plain')
-                    self.assertEqual(value['terminal'], {'ansi': '\x1b[31mplain', 'theme': 'light'})
+                    self.assertEqual(value['terminal'], {'ansi': '\x1b[31mplain', 'size': [80, 24], 'theme': 'light'})
                     self.assertNotIn('terminal', hub.local_preview(connection, agent, True))
                     hub.local_preview(connection, agent, False, True)
                     theme.assert_called_once_with(connection)
@@ -77,6 +78,44 @@ class TerminalCaptureTests(unittest.TestCase):
                 self.assertEqual(bridge.terminal_theme(connection), 'light')
             finally:
                 subprocess.run(['tmux', '-S', socket, 'kill-server'], env=env, capture_output=True)
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux is required')
+    def test_one_call_captures_every_pane_and_a_missing_pane_fails_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            socket = str(Path(directory) / 'tmux.sock')
+            env = {k: v for k, v in os.environ.items() if k not in ('TMUX', 'TMUX_PANE')}
+            base = ['tmux', '-S', socket, '-f', '/dev/null']
+            try:
+                for text in ('one\\n\\ntwo   \\n\\n', 'three\\n'):
+                    action = ['new-session', '-d', '-x', '40', '-y', '6'] if 'one' in text else ['split-window', '-d']
+                    subprocess.run(base + action + [f"printf '{text}'; seq 20; sleep 30"], env=env, check=True)
+                first, second = bridge.run({'kind': 'local', 'socket': socket}, ['list-panes', '-F', '#{pane_id}']).split()
+                time.sleep(.3)
+                requests = [(first, 60), ('%999', 60), (second, 0), ('%999', 0), ('%998', 0), (first, 0), (second, 60)]
+                real = subprocess.run
+                # Over SSH the remote shell runs the joined command line: run it under sh here.
+                remote = lambda command, **kwargs: real(['sh', '-c', command[-1]], **kwargs)
+                for kind, runner in (('local', real), ('ssh', remote)):
+                    connection = {'kind': kind, 'socket': socket, 'target': 'fixture'}
+                    with patch.object(bridge.subprocess, 'run', side_effect=runner) as calls:
+                        shots = bridge.captures(connection, requests)
+                    self.assertEqual(calls.call_count, 3)
+                    self.assertTrue(all(command.args[0][0] == ('ssh' if kind == 'ssh' else 'tmux') for command in calls.call_args_list))
+                    for (pane, lines), shot in zip(requests, shots):
+                        if pane.startswith('%99'):
+                            self.assertIsInstance(shot, bridge.BridgeError)
+                            self.assertIn(pane, str(shot))
+                        else:
+                            self.assertEqual(shot, bridge.capture({'kind': 'local', 'socket': socket}, pane, lines))
+                    self.assertIn('one\n\ntwo\n', shots[0])
+                    self.assertTrue(shots[6].startswith('three\n1\n'))
+                self.assertEqual(bridge.captures({'kind': 'local', 'socket': socket}, []), [])
+                with patch.object(bridge.subprocess, 'run', side_effect=subprocess.TimeoutExpired('tmux', 8)) as calls:
+                    shots = bridge.captures({'kind': 'local', 'socket': socket}, requests)
+                self.assertEqual(calls.call_count, 1)
+                self.assertTrue(all(isinstance(shot, bridge.BridgeError) for shot in shots))
+            finally:
+                subprocess.run(base + ['kill-server'], env=env, capture_output=True)
 
 
 if __name__ == '__main__':

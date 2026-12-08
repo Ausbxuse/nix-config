@@ -25,7 +25,7 @@ class NativeTests(unittest.TestCase):
     def test_model_change_is_thread_scoped_and_validated_against_runtime_catalog(self):
         thread = {**metadata({'type':'active','activeFlags':[]}), 'model':'sol', 'reasoningEffort':'low'}
         calls = []
-        catalog = [{'model':'sol','displayName':'Sol','defaultReasoningEffort':'low',
+        catalog = [{'model':'sol','displayName':'Sol','defaultReasoningEffort':'low','description':'Fast',
                     'supportedReasoningEfforts':[{'reasoningEffort':'low'},{'reasoningEffort':'ultra'}]},
                    {'model':'luna','displayName':'Luna','defaultReasoningEffort':'medium',
                     'supportedReasoningEfforts':[{'reasoningEffort':'medium'},{'reasoningEffort':'max'}]}]
@@ -42,6 +42,7 @@ class NativeTests(unittest.TestCase):
         with patch.object(native,'call',side_effect=call):
             before = native.model_settings(BINDING)
             self.assertEqual(before['effort'],'low')
+            self.assertEqual([row['description'] for row in before['models']],['Fast',''])
             for model, effort in [('missing','low'),('luna','ultra'),('luna',None)]:
                 with self.assertRaisesRegex(NativeError,'supported'):
                     native.change_model(BINDING,before['version'],model,effort)

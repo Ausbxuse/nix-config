@@ -89,7 +89,7 @@ class RecoveryTests(unittest.TestCase):
                     self.assertEqual(observed['summary'],'Selected model is at capacity')
                     with patch.object(bridge,'verify_agent',return_value=agent), patch.object(bridge,'run',return_value=screen) as run:
                         bridge.retry_capacity(self.connection,agent)
-                        self.assertEqual(run.call_args.kwargs['stdin'],'continue')
+                        self.assertEqual(run.call_args_list[-2].kwargs['stdin'],'continue')
                 # Quoted output and subsequent turns cannot trigger retries.
                 self.assertFalse(bridge.capacity_error(agent,'  '+screen))
                 self.assertFalse(bridge.capacity_error(agent,screen+'\n• Working (1s • esc to interrupt)\n› '))
@@ -130,8 +130,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(bridge.empty_codex_editor(self.agent, SCREEN.replace('› ', '›')))
         with patch.object(bridge,'verify_agent',return_value=self.agent), patch.object(bridge,'run',return_value=SCREEN) as run:
             bridge.retry_capacity(self.connection,self.agent)
-            self.assertEqual(run.call_count,2)
-            self.assertEqual(run.call_args.kwargs['stdin'],'continue')
+            self.assertEqual(run.call_count,3)  # capture, paste, then Enter once the paste settles
+            self.assertEqual(run.call_args_list[-2].kwargs['stdin'],'continue')
         for screen, change in ((SCREEN+'\n• Working (1s • esc to interrupt)',{}),
                                (SCREEN.replace('› ','› my draft'),{}), (SCREEN,{'cursor_x':'6'}),
                                (SCREEN,{'in_mode':'1'}), ('Ready\n\n› \n',{})):

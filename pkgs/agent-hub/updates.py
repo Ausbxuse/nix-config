@@ -128,6 +128,11 @@ class Updates:
         self.entries, self.lock = OrderedDict(), threading.Lock()
 
     def response(self, scope, value, version=''):
+        return self.sized_response(scope, value, version)[0]
+
+    def sized_response(self, scope, value, version=''):
+        """response(), and about how many bytes it encodes to (its value's or its changes'), from
+        the encoding it makes anyway."""
         raw, now = encoded(value), self.clock()
         current = hashlib.sha256(scope.encode() + b'\0' + raw).hexdigest()[:24]
         with self.lock:
@@ -135,14 +140,15 @@ class Updates:
                 if now - entry[1] > self.ttl:
                     del self.entries[key]
             base = self.entries.get(version)
-            result = {'version': current, 'value': value}
+            result, size = {'version': current, 'value': value}, len(raw)
             if base and base[0] == scope:
                 delta = {'version': current, 'base': version, 'changes': changes(base[2], value)}
-                if len(encoded(delta)) < len(raw):
-                    result = delta
+                delta_size = len(encoded(delta))
+                if delta_size < len(raw):
+                    result, size = delta, delta_size
             if len(raw) <= self.byte_limit:
                 self.entries[current] = (scope, now, copy.deepcopy(value), len(raw))
                 self.entries.move_to_end(current)
                 while len(self.entries) > self.limit or sum(entry[3] for entry in self.entries.values()) > self.byte_limit:
                     self.entries.popitem(last=False)
-            return result
+            return result, size

@@ -64,6 +64,20 @@ class ClaudeSessionTests(unittest.TestCase):
         self.assertEqual(identity['session'], self.session)
         self.assertTrue(self.reader.match(agent, '', connection=self.connection)['session_verified'])
 
+    def test_a_session_resumed_from_another_folder_keeps_its_first_transcript(self):
+        # Started in ~/Documents/USC/phd_app, resumed from ~/doc/usc/phd_app: Claude keeps
+        # writing the first folder's transcript (the model menu's 409, 3 December).
+        old = self.config / 'projects' / '-old-place' / f'{self.session}.jsonl'
+        old.parent.mkdir(parents=True)
+        self.transcript.rename(old)
+        identity = self.sessions.binding(self.agent, self.connection)
+        self.assertEqual(identity['path'], str(old))
+        # two candidates: not a guess
+        twin = self.config / 'projects' / '-other' / f'{self.session}.jsonl'
+        twin.parent.mkdir(parents=True)
+        twin.write_text('')
+        self.assertIsNone(self.sessions.binding(self.agent, self.connection))
+
     def test_records_under_the_new_name_of_a_renamed_folder_are_the_same_conversation(self):
         # Claude's records switch to the new name; the registry keeps the old (gpu-004's teleop
         # rewrite, 8 November: read as another session, its messages, the one just taken among them, unread).

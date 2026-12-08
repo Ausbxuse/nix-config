@@ -43,6 +43,10 @@
       ./codex_account.py
       ./federation.py
       ./transcripts.py
+      ./steps.py
+      ./codex_stream.py
+      ./claude_hooks.py
+      ./claude_hook.py
       ./screen_reader.py
       ./message_content.py
       ./claude_sessions.py

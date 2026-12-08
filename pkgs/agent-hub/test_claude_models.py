@@ -95,6 +95,7 @@ class ClaudeModelTests(unittest.TestCase):
         before = self.adapter.settings({}, self.term.agent)
         self.assertEqual((before['model'],before['effort']), ('Opus','medium'))
         self.assertEqual([row['default_effort'] for row in before['models']], ['medium','medium'])
+        self.assertEqual([row['description'] for row in before['models']], ['Model description','Model description'])
         self.assertFalse(self.term.open)
         self.assertNotIn('s', self.term.keys)
         change = {**before,'model':'Sonnet','effort':'high'}

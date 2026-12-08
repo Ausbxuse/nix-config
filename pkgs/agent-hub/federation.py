@@ -18,7 +18,9 @@ from urllib.parse import urlparse
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
 from bridge import BridgeError
-from updates import UpdateBases, apply_update
+import hashlib
+from updates import UpdateBases, apply_update, encoded
+from live import meaningful
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -78,6 +80,11 @@ class Mesh:
         self.read_bases = UpdateBases()
         self.peer_errors = {}
         self.last_seen = {}
+        self.connected = set()  # peers with a long-poll in flight: quiet but known reachable
+        self.signal, self.generation = threading.Condition(), 0
+        self.holders, self.sent = {}, {}
+        if hasattr(getattr(hub, 'live', None), 'listeners'):
+            hub.live.listeners.append(self.notify)
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
         with hub.db() as db:
             db.executescript("""
@@ -110,6 +117,7 @@ class Mesh:
             seq = db.execute("SELECT COALESCE(MAX(seq),0)+1 FROM journal WHERE origin=?", (self.node_id,)).fetchone()[0]
             clock = db.execute("SELECT COALESCE(MAX(clock),0)+1 FROM journal").fetchone()[0]
             db.execute("INSERT INTO journal VALUES(?,?,?,?,?,?)", (self.node_id, seq, clock, kind, json.dumps(payload), created if created is not None else time.time()))
+        self.notify()
 
     def migrate_history(self):
         with self.hub.db() as db:
@@ -142,6 +150,50 @@ class Mesh:
     def cursors(self):
         with self.hub.db() as db:
             return {row[0]: row[1] for row in db.execute("SELECT origin,MAX(seq) FROM journal GROUP BY origin")}
+
+    def notify(self):
+        with self.signal:
+            self.generation += 1
+            self.signal.notify_all()
+
+    def fingerprint(self, snapshot):
+        # Usage meters tick without anyone needing them sooner than the keepalive.
+        quiet = {'usage', 'claude_usage', 'checked_at'}
+        def strip(value):
+            if isinstance(value, dict):
+                return {key: strip(item) for key, item in value.items() if key not in quiet}
+            return [strip(item) for item in value] if isinstance(value, list) else value
+        return hashlib.sha256(encoded(strip(meaningful(snapshot)))).digest()
+
+    def hold(self, peer_id, wait, have=None):
+        """Long-poll: block until this node has something the peer lacks (journal events beyond
+        its cursors, or a snapshot unlike the last one sent), `wait` seconds pass, or the hub
+        stops. One waiter per peer: a newer request releases the older one."""
+        if have is not None and not isinstance(have, dict):
+            return
+        token = object()
+        with self.signal:
+            self.holders[peer_id] = token
+        self.notify()
+        end = time.monotonic() + wait
+        try:
+            while True:
+                seen = self.generation  # a notify after this point must not be missed
+                if self.hub.stop.is_set() or self.holders.get(peer_id) is not token:
+                    return
+                if have is not None and any(seq > have.get(origin, 0) for origin, seq in self.cursors().items()):
+                    return
+                if self.fingerprint(self.local_export()) != self.sent.get(peer_id):
+                    return
+                left = end - time.monotonic()
+                if left <= 0:
+                    return
+                with self.signal:
+                    self.signal.wait_for(lambda: self.generation != seen, min(left, 10))
+        finally:
+            with self.signal:
+                if self.holders.get(peer_id) is token:
+                    del self.holders[peer_id]
 
     def export(self, have):
         if not isinstance(have, dict) or any(key not in self.known or type(seq) is not int or seq < 0 for key, seq in have.items()):
@@ -224,6 +276,8 @@ class Mesh:
                               'Authorization': 'Bearer ' + peer['token']})
         action = (value or {}).get("action", value or {})
         timeout = 110 if action.get("type") == "fork" and method in ("action", "execute", "worker/execute") else 20 if method.endswith('image/upload') else 12 if method in ("action", "execute", "worker/execute", "supervisor", "handoff") else 5
+        if method in ('sync', 'worker/snapshot') and (value or {}).get('wait'):
+            timeout = value['wait'] + 15
         try:
             with self.opener.open(request, timeout=timeout) as response:
                 limit = 4_300_000 if method.endswith('image/read') else 4_000_000
@@ -284,20 +338,20 @@ class Mesh:
             agent.pop('preview', None)
         return {key: snapshot[key] for key in ('connections', 'agents', 'supervisor')}
 
-    def sync(self, peer_id, refresh=False):
+    def sync(self, peer_id, refresh=False, wait=0):
         if self.is_worker:
             raise BridgeError('Worker nodes cannot contact other hubs')
         with self.sync_locks[peer_id]:
             try:
                 if self.peers[peer_id].get('role') == 'worker':
-                    value = self.read_request(peer_id, 'worker/snapshot', {'refresh': True} if refresh else None)
+                    value = self.read_request(peer_id, 'worker/snapshot', {**({'refresh': True} if refresh else {}), **({'wait': wait} if wait else {})} or None)
                     if value.get('node_id') != peer_id:
                         raise BridgeError('Worker identity mismatch')
                     self.validate_worker_snapshot(peer_id, value.get('snapshot'))
                     self.record_worker_changes(peer_id, value['snapshot'])
                 else:
                     for page in range(20):
-                        value = self.read_request(peer_id, 'sync', {'have': self.cursors(), **({'refresh': True} if refresh and page == 0 else {})})
+                        value = self.read_request(peer_id, 'sync', {'have': self.cursors(), **({'refresh': True} if refresh and page == 0 else {}), **({'wait': wait} if wait and page == 0 else {})})
                         if value.get('node_id') != peer_id:
                             raise BridgeError('Peer identity mismatch')
                         self.ingest(value['events'])
@@ -307,12 +361,15 @@ class Mesh:
                 with self.lock:
                     self.last_seen[peer_id] = time.time()
                     self.peer_errors.pop(peer_id, None)
+                    if wait:
+                        self.connected.add(peer_id)
                 self.hub.live.wake()
                 if hasattr(self.hub, 'watcher'):
                     self.hub.watcher.wake.set()
             except BridgeError as exc:
                 with self.lock:
                     self.peer_errors[peer_id] = str(exc)
+                    self.connected.discard(peer_id)
                 self.hub.live.wake()
                 raise
 
@@ -322,17 +379,34 @@ class Mesh:
         for peer_id in self.peers:
             threading.Thread(target=self.poll, args=(peer_id,), daemon=True).start()
 
+    LONG_POLL = 60
+
     def poll(self, peer_id):
+        """Catch up with a plain sync, then hold a long-poll the peer answers when it has news
+        (or after LONG_POLL s as a keepalive). A peer that ignores `wait` answers at once: the
+        loop then falls back to one request per poll_interval. Errors back off 1 s .. 30 s."""
+        delay = 0
+        wait = 0  # the first sync is the catch-up on (re)connect
         while not self.hub.stop.is_set():
+            started = time.monotonic()
             try:
-                self.sync(peer_id)
+                self.sync(peer_id, wait=wait)
+                delay = 0
+                wait = self.LONG_POLL
             except BridgeError:
-                pass
+                delay, wait = self.backoff(delay), 0
             except Exception as exc:
                 with self.lock:
                     self.peer_errors[peer_id] = str(exc)[:300]
+                    self.connected.discard(peer_id)
                 logging.exception("Peer polling failed; retrying %s", peer_id)
-            self.hub.stop.wait(self.hub.poll_interval)
+                delay, wait = self.backoff(delay), 0
+            if self.hub.stop.wait(delay or max(self.hub.poll_interval - (time.monotonic() - started), 0)):
+                return
+
+    @staticmethod
+    def backoff(delay):
+        return min(max(delay * 2, 1), 30)
 
     def entries(self):
         if self.is_worker:
@@ -341,13 +415,13 @@ class Mesh:
         with self.lock:
             for node, peer in self.peers.items():
                 cached = self.cache.get(node, {})
-                online = node not in self.peer_errors and time.time() - self.last_seen.get(node, 0) < 15
+                online = node not in self.peer_errors and (node in self.connected or time.time() - self.last_seen.get(node, 0) < 15)
                 for conn in cached.get('connections', [{'id': node, 'label': peer.get('label', node), 'socket': ''}]):
                     # Only the peer's own observations are exported, never recursively cached nodes.
                     config = {**conn, 'kind': 'peer', 'peer_id': node, 'target': peer.get('ssh_target', ''), 'url': peer['url'],
                               'peer_role': peer.get('role', 'peer')}
                     entries.append({'config': config, 'status': 'online' if online and conn.get('status') == 'online' else 'offline',
-                                    'error': self.peer_errors.get(node, '') or conn.get('error', ''), 'last_seen': conn.get('last_seen', 0),
+                                    'error': self.peer_errors.get(node, '') or conn.get('error', ''), 'last_seen': time.time() if node in self.connected else conn.get('last_seen', 0),
                                     'agents': copy.deepcopy([a for a in cached.get('agents', []) if a['connection_id'] == conn['id']])})
         return entries
 
@@ -367,7 +441,7 @@ class Mesh:
         else:
             with self.lock:
                 status = dict(self.cache.get(owner, {}).get('supervisor', {}))
-                status['available'] = bool(status.get('available')) and owner not in self.peer_errors and time.time() - self.last_seen.get(owner, 0) < 15
+                status['available'] = bool(status.get('available')) and owner not in self.peer_errors and (owner in self.connected or time.time() - self.last_seen.get(owner, 0) < 15)
         return {**self.hub.local_supervisor_status(), **status, **authority, 'node_id': self.node_id}
 
     def handoff(self, target):

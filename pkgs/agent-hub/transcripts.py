@@ -8,6 +8,7 @@ Only user/assistant text and supported command envelopes are read, never reasoni
 from collections import OrderedDict
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,34 @@ import time
 from bridge import CODEX_PLACEHOLDERS, TOOL_PREFIX, terminal_content
 from claude_sessions import ClaudeSessions
 from message_content import user_text
+import steps as agent_steps
+
+
+def zstd_bytes(path, limit=64 * 1024 * 1024, head=None):
+    """A compressed rollout's text (Codex's compression worker writes .jsonl.zst), bounded."""
+    try:
+        from compression import zstd  # Python 3.14+
+    except ImportError:
+        zstd = None
+    raw = Path(path).read_bytes()
+    if zstd is not None:
+        decompressor = zstd.ZstdDecompressor()
+        data = decompressor.decompress(raw, max_length=head or limit)
+    else:
+        import subprocess
+        result = subprocess.run(['zstd', '-dcq'], input=raw, capture_output=True, timeout=30)
+        if result.returncode != 0:
+            raise OSError('zstd could not read ' + str(path))
+        data = result.stdout[:head or limit]
+    if head is None and len(data) >= limit:
+        raise OSError('Compressed rollout is too large to read')
+    return data
+
+
+def rollout_paths(root):
+    """Plain rollouts, and compressed ones whose plain file is gone (the plain file wins)."""
+    plain = set(root.glob("*/*/*/rollout-*.jsonl"))
+    return list(plain) + [path for path in root.glob("*/*/*/rollout-*.jsonl.zst") if path.with_suffix('') not in plain]
 
 
 def normalized(text):
@@ -234,6 +263,13 @@ def input_text_parts(content):
 
 def claude_display(record, body):
     """Interpret known CLI envelopes, never arbitrary XML in user prose/code."""
+    # A subagent's hand-back (Claude Code gives it as a meta record from a peer,
+    # "Another Claude session sent a message: <agent-message from=…>"): a report,
+    # naming the agent, so a client can tell which subagent ended.
+    origin = record.get("origin") if isinstance(record.get("origin"), dict) else {}
+    if origin.get("kind") == "peer" and origin.get("handback") is True:
+        sender = origin.get("from") if isinstance(origin.get("from"), str) else ""
+        return {"role": "tool", "kind": "task-update", "text": "A helper agent reported back", **({"agent": sender} if sender else {})}
     if record.get("isMeta"):
         return None
     text = body.strip()
@@ -266,11 +302,18 @@ def claude_display(record, body):
         summary = re.search(r"<summary>([\s\S]*?)</summary>", text)
         if not summary:
             return None
-        return {"role": "tool", "kind": "task-update", "text": summary[1].strip()}
+        # the task id (a background agent's own id) and status of every notification, so a client
+        # can end the agent whose report names no agent
+        task = re.search(r"<task-id>([\s\S]*?)</task-id>", text)
+        status = re.search(r"<status>([\s\S]*?)</status>", text)
+        return {"role": "tool", "kind": "task-update", "text": summary[1].strip(),
+                **({"task": task[1].strip()} if task and task[1].strip() else {}),
+                **({"status": status[1].strip()} if status and status[1].strip() else {})}
     # A helper agent's report handed back to it (Claude Code gives it the agent as a message):
     # the agent's own input, not something the user said.
     if text.startswith("<agent-message "):
-        return {"role": "tool", "kind": "task-update", "text": "A helper agent reported back"}
+        sender = re.match(r'<agent-message from="([^"]+)"', text)
+        return {"role": "tool", "kind": "task-update", "text": "A helper agent reported back", **({"agent": sender[1]} if sender else {})}
     return {"role": record["message"]["role"], "text": body}
 
 
@@ -340,7 +383,7 @@ def fuller(question, asked):
 
 class Transcripts:
     def __init__(self, root=None, claude_root=None):
-        self.root = Path(root or Path.home() / ".codex/sessions").resolve()
+        self.root = Path(root or Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'sessions').resolve()
         self.claude_root = Path(claude_root or Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude') / 'projects').resolve()
         self.claude_sessions = ClaudeSessions(self.claude_root.parent)
         self.lock = threading.RLock()
@@ -361,7 +404,7 @@ class Transcripts:
             # A rollout stays in its creation-date directory when resumed.
             # Rank by its actual activity, not the date of the parent folder:
             # short supervisor runs must not hide older, still-live sessions.
-            for path in self.root.glob("*/*/*/rollout-*.jsonl"):
+            for path in rollout_paths(self.root):
                 try:
                     if path.is_file() and not path.is_symlink():
                         paths.append((path.stat().st_mtime_ns, path))
@@ -376,8 +419,11 @@ class Transcripts:
                 key = str(path)
                 if key not in self.cwds:
                     try:
-                        with open(path, 'rb') as f:
-                            head = f.read(65536)
+                        if path.suffix == '.zst':
+                            head = zstd_bytes(path, head=65536)
+                        else:
+                            with open(path, 'rb') as f:
+                                head = f.read(65536)
                         found = re.search(rb'"cwd":"((?:[^"\\]|\\.)*)"', head)
                         self.cwds[key] = json.loads(b'"' + found.group(1) + b'"') if found else ''
                     except (OSError, ValueError):
@@ -411,6 +457,8 @@ class Transcripts:
             payload = record.get('payload', {})
             if not isinstance(payload, dict):
                 return
+            if 'steps' in state:  # live reads only; the archive indexes prose
+                agent_steps.codex_record(record, state)
             if record.get('type') == 'turn_context' or (record.get('type') == 'event_msg' and payload.get('type') == 'task_started'):
                 if payload.get('turn_id') and (payload.get('turn_id') != state['turn'] or payload.get('type') == 'task_started'):
                     state['lifecycle'] = dict(state='running', turn_id=payload['turn_id'], at=record.get('timestamp', ''))
@@ -468,6 +516,9 @@ class Transcripts:
             # command, not as a user record; it is still what the user said.
             # (Only what a person typed, or a helper agent's report, shown as such below; not other
             # input the harness queues for the agent.)
+            if 'steps' in state and record.get('type') in ('user', 'queue-operation', 'attachment'):
+                notice = record.get('content') if isinstance(record.get('content'), str) else json.dumps(record.get('message') or record.get('attachment') or '')
+                agent_steps.claude_notice(notice, state, record.get('timestamp', ''))
             queued = record.get('attachment') if record.get('type') == 'attachment' else None
             origin = (queued.get('origin') if isinstance(queued, dict) and isinstance(queued.get('origin'), dict) else None) or {}
             if (isinstance(queued, dict) and queued.get('type') == 'queued_command' and queued.get('commandMode', 'prompt') == 'prompt'
@@ -495,9 +546,16 @@ class Transcripts:
                 else:
                     state['cwd'], state['messages'] = cwd, []
                     state['lifecycle'] = {}
+                    if 'steps' in state:
+                        for key in ('plan', 'anchor', 'plan_calls', 'turns', 'turn_at', 'usage_total'):
+                            state.pop(key, None)
+                        state['steps'] = {}
+            if 'steps' in state:  # live reads only; the archive indexes prose
+                agent_steps.claude_record(record, state)
             display = claude_display(record, body) if body and payload['role'] == 'user' else {'role': 'assistant', 'text': body} if body else None
             claude_lifecycle(record, payload, body, display, state)
-            if not body or len(body) > max_text or not display:
+            # (a hand-back's report is long; its message is the short "reported back")
+            if not body or not display or (len(body) > max_text and display.get('kind') != 'task-update'):
                 return
             # Only structured tool-use metadata identifies progress. Ordinary
             # answers, even tentative prose, remain fully visible.
@@ -510,6 +568,10 @@ class Transcripts:
             if state['messages'] and state['messages'][-1]['id'] == item['id']:
                 return
         state['messages'].append(item)
+        if 'steps' in state:
+            state['anchor'] = item['id']
+            if item.get('role') == 'user':
+                agent_steps.claim_turn(state, item['id'])
         if len(state['messages']) > 200:
             del state['messages'][:-200]
 
@@ -522,21 +584,29 @@ class Transcripts:
         with self.lock:
             stat = path.stat()
             stamp = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            subdir = path.with_suffix('') / 'subagents' if runtime == 'claude' else None
+            if subdir is not None and subdir.is_dir():
+                stamp += (subdir.stat().st_mtime_ns, max((p.stat().st_mtime_ns for p in subdir.glob('agent-*.jsonl')), default=0))
+            compressed = runtime == 'codex' and path.suffix == '.zst'
             cached = self.cache.get(key)
             if cached and cached['stamp'] == stamp:
                 self.metrics['cache_hits'] += 1
                 self.cache.move_to_end(key)
                 return cached['view']['cwd'], list(cached['view']['messages'])
-            with path.open('rb') as file:
+            # A compressed rollout is read whole (it is archived, not appended to); its
+            # stamp is the compressed file's, so any change re-reads it.
+            source = io.BytesIO(zstd_bytes(path)) if compressed else path.open('rb')
+            size = source.getbuffer().nbytes if compressed else stat.st_size
+            with source as file:
                 def read(size):
                     value = file.read(size)
                     self.metrics['bytes_read'] += len(value)
                     return value
                 # A small prefix and committed-tail anchor detect replacement,
                 # truncation and rewritten tails before trusting append offsets.
-                prefix = read(min(256, stat.st_size))
-                append = bool(cached and stamp[:2] == cached['stamp'][:2] and stat.st_size > cached['stamp'][3]
-                              and stat.st_size - cached['offset'] <= (16_000_000 if history else 2_000_000)
+                prefix = read(min(256, size))
+                append = bool(not compressed and cached and stamp[:2] == cached['stamp'][:2] and size > cached['stamp'][3]
+                              and size - cached['offset'] <= (16_000_000 if history else 2_000_000)
                               and prefix[:len(cached['prefix'])] == cached['prefix'])
                 if append:
                     file.seek(max(0, cached['offset'] - 256))
@@ -545,7 +615,7 @@ class Transcripts:
                     offset, state = cached['offset'], copy.deepcopy(cached['state'])
                 else:
                     self.metrics['resets'] += 1
-                    state = dict(cwd='', session='', turn='', lifecycle={}, messages=[])
+                    state = dict(cwd='', session='', turn='', lifecycle={}, messages=[], steps={})
                     if runtime == 'codex':
                         file.seek(0)
                         meta_line = file.readline(512_000)
@@ -556,7 +626,7 @@ class Transcripts:
                         state.update(cwd=meta['payload'].get('cwd', ''), session=meta['payload'].get('id', ''))
                         if not state['cwd']:
                             return '', []
-                    offset = max(0, stat.st_size - (16_000_000 if history else 2_000_000))
+                    offset = max(0, size - (16_000_000 if history else 2_000_000))
                     if offset:
                         file.seek(offset - 1)
                         if read(1) != b'\n':
@@ -564,7 +634,7 @@ class Transcripts:
                             self.metrics['bytes_read'] += len(skipped)
                             offset = file.tell()
                 file.seek(offset)
-                data = read(max(0, stat.st_size - offset))
+                data = read(max(0, size - offset))
                 committed = data.rfind(b'\n') + 1
                 for line in data[:committed].splitlines():
                     self._parse_record(line, state, runtime)
@@ -574,9 +644,12 @@ class Transcripts:
                 view = copy.deepcopy(state)
                 if data[committed:]:
                     self._parse_record(data[committed:], view, runtime)
+                if subdir is not None:
+                    self._subagent_logs(subdir, view)
                 file.seek(max(0, offset - 256))
                 guard = read(min(256, offset))
-            weight = sum(len(item['text'].encode()) for item in state['messages'] + view['messages']) + 1024
+            weight = (sum(len(item['text'].encode()) for item in state['messages'] + view['messages']) + 1024 +
+                      2 * len(json.dumps(view.get('steps', {}), ensure_ascii=False)))
             if cached:
                 self.cache_bytes -= cached['weight']
                 del self.cache[key]
@@ -586,6 +659,44 @@ class Transcripts:
             while len(self.cache) > 120 or self.cache_bytes > 32 * 1024 * 1024:
                 self.cache_bytes -= self.cache.popitem(last=False)[1]['weight']
             return view['cwd'], list(view['messages'])
+
+    def _subagent_logs(self, subdir, view):
+        """The last 256 KB of each running subagent's log, folded into its step."""
+        for step in view.get('steps', {}).values():
+            sub = (step.get('_meta') or {}).get('subagent') or {}
+            if sub.get('state') != 'running' or not re.fullmatch(r'[0-9a-z]{6,40}', sub.get('id', '')):
+                continue
+            log = subdir / f"agent-{sub['id']}.jsonl"
+            if log.is_symlink() or not log.is_file():
+                continue
+            with log.open('rb') as file:
+                size = log.stat().st_size
+                file.seek(max(0, size - 256_000))
+                data = file.read()
+                self.metrics['bytes_read'] += len(data)
+            lines = data.splitlines()[1:] if size > 256_000 else data.splitlines()
+            agent_steps.claude_subagent_log(step, lines)
+
+    def structured(self, path, runtime, history, selected, messages):
+        """The log's steps and plan for a preview that shows [selected] of [messages].
+
+        Steps are anchored to the prose message before them; a preview that stops at
+        its matched message, or shows only the newest few, gets only the steps that
+        follow what it shows (and those before every message, when it starts at the
+        first one). Steps have their own cap, so tool calls never push prose out.
+        """
+        with self.lock:
+            view = self.cache.get((Path(path).resolve(), runtime, bool(history)), {}).get('view', {})
+        allowed = {item['id'] for item in selected}
+        if not messages or (selected and selected[0]['id'] == messages[0]['id']):
+            allowed.add('')
+        result = {'steps': agent_steps.view(view, allowed, *((300, 768_000) if history else (40, 256_000)))}
+        if view.get('plan', {}).get('entries'):
+            result['plan'] = copy.deepcopy(view['plan'])
+        turns = agent_steps.turns_view(view, {item['id'] for item in selected})
+        if turns:
+            result['turns'] = turns
+        return result
 
     def observe(self, binding, terminal):
         """Use structured turn events only after this pane's session is verified."""
@@ -651,7 +762,7 @@ class Transcripts:
                     while sum(len(item['text']) for item in selected) > (500_000 if history else 150_000) and len(selected) > 1:
                         selected.pop(0)
                     return {'source': 'original', 'messages': selected, 'history': history,
-                            'session_verified': True,
+                            'session_verified': True, **self.structured(identity['path'], 'claude', history, selected, messages),
                             'history_note': 'Up to 200 messages from the last 16 MB of the active Claude session.' if history else '',
                             **({'archive_source': identity['path']} if binding else {})}
         draft = editor_draft(capture)
@@ -758,6 +869,7 @@ class Transcripts:
         while sum(len(item["text"]) for item in selected) > (500_000 if history else 150_000) and len(selected) > 1:
             selected.pop(0)
         return {"source": "original", "messages": selected, "history": history,
+                **self.structured(path, runtime, history, selected, messages),
                 "history_note": "Up to 200 messages from the last 16 MB of the matched session." if history else "",
                 **({'archive_source': str(path.resolve())} if binding else {}),
                 **({'binding': identity} if binding and identity.get('thread_id') else {})}

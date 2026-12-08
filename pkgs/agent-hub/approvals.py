@@ -251,6 +251,17 @@ class Approvals:
                 raise NativeError('Refresh the approval before answering it.')
             return client.answer(binding, identity, expected, decision)
 
+    def waiting(self, thread_id):
+        """The items this thread's pending approval requests name (for the step rows)."""
+        with self.lock:
+            client = self.clients.get(thread_id)
+            if not client:
+                return []
+            with client.lock:
+                return [{'itemId': request['params'].get('itemId'), 'method': request['method'],
+                         'command': request['params'].get('command') if isinstance(request['params'].get('command'), str) else None}
+                        for request in client.pending.values()]
+
     def forget(self, thread_id):
         with self.lock:
             client = self.clients.pop(thread_id, None)

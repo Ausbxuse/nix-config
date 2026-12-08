@@ -41,7 +41,7 @@ class NativeCodex:
     capabilities = {'experimentalApi': True}
 
     def __init__(self, path=None, timeout=.6):
-        self.path = Path(path or Path.home() / '.codex/app-server-control/app-server-control.sock')
+        self.path = Path(path or Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'app-server-control/app-server-control.sock')
         self.timeout, self.retry_at = timeout, 0
         self.ws, self.counter, self.socket_stamp = None, 0, None
         self.lock, self.cache = threading.RLock(), OrderedDict()
@@ -267,8 +267,10 @@ class NativeCodex:
                     efforts = [e.get('reasoningEffort') for e in row.get('supportedReasoningEfforts', [])]
                     if not isinstance(model, str) or not model or not all(isinstance(e, str) and e for e in efforts):
                         raise NativeError('The runtime returned invalid model settings')
+                    description = row.get('description')
                     models.append({'id':model, 'label':row.get('displayName') or model, 'efforts':efforts,
-                                   'default_effort':row.get('defaultReasoningEffort')})
+                                   'default_effort':row.get('defaultReasoningEffort'),
+                                   'description':description if isinstance(description, str) else ''})
                 cursor = result.get('nextCursor')
                 if not cursor:
                     break

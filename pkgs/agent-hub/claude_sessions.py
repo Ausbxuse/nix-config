@@ -77,6 +77,11 @@ class ClaudeSessions:
                 return None
             project = ''.join(char if char.isascii() and (char.isalnum() or char == '-') else '-' for char in record['cwd'])
             transcript = self.root / 'projects' / project / f'{session}.jsonl'
+            if not transcript.exists():
+                # A session resumed from a moved or renamed folder keeps writing to
+                # its first folder's transcript: take the one file with its id.
+                found = list((self.root / 'projects').glob(f'*/{session}.jsonl'))
+                transcript = found[0] if len(found) == 1 else transcript
             if transcript.is_symlink() or not transcript.resolve().is_relative_to(self.root / 'projects') or not transcript.is_file():
                 return None
             return {'path': str(transcript), 'session': session, 'pid': pid, 'start': process[19], 'cwd': record['cwd']}

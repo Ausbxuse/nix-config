@@ -1,6 +1,9 @@
+import os
 import unittest
+from unittest.mock import patch
 
 import bridge
+from test_hub import row
 
 
 CLAUDE_BASH = ("/run/current-system/sw/bin/zsh -c source /home/u/.claude/shell-snapshots/snapshot-zsh-1-x.sh 2>/dev/null || true "
@@ -36,6 +39,40 @@ class ShellWaitTest(unittest.TestCase):
         quick = CLAUDE_BASH.replace("python mix.py --robot '\"'\"'pt'\"'\"'", "ls")
         table = self.table(("100", "1", 9000, "claude"), ("200", "100", 20, quick), ("300", "100", 600, CLAUDE_BASH))
         self.assertEqual(bridge.waiting_on(table, "100", "claude", 10_000)["command"], "python mix.py --robot 'pt'")
+
+    def test_foregrounds_come_from_the_same_process_table(self):
+        panes = row(pid="100", command="claude")
+        table = ("      1       0      -1  9000 /sbin/init\n    100       1     100  9000 claude\n"
+                 "    200     100     100   964 " + CLAUDE_BASH + "\n")
+        ps = ["ps", "-o", "pid=,tpgid=", "-p", "100"]
+        connection = {"id": "c", "kind": "ssh", "label": "c", "target": "c"}  # (a local one reads /proc)
+        with patch.object(bridge, "run", return_value=panes), patch.object(bridge, "run_command", side_effect=lambda c, command: table) as run:
+            agent, = bridge.list_agents(connection)
+        self.assertEqual((agent["foreground_pid"], agent["live"], agent["shell"]["command"]), ("100", True, "python mix.py --robot 'pt'"))
+        self.assertNotIn(ps, [call.args[1] for call in run.call_args_list])
+        # A host whose ps lacks those columns still gets them from ps -p.
+        def fallback(c, command):
+            if command == ps:
+                return "  100   100\n"
+            raise bridge.BridgeError("ps: unknown keyword")
+        with patch.object(bridge, "run", return_value=panes), patch.object(bridge, "run_command", side_effect=fallback):
+            agent, = bridge.list_agents(connection)
+        self.assertEqual((agent["foreground_pid"], agent["live"], agent.get("shell")), ("100", True, None))
+
+    def test_this_hosts_table_is_read_from_proc(self):
+        with patch.object(bridge, "run_command") as run:
+            table = bridge.processes({"id": "c", "kind": "local", "label": "c"})
+            below = bridge.processes({"id": "c", "kind": "local", "label": "c"}, [str(os.getppid())], 1)
+            children = bridge.shell_children({"id": "c", "kind": "local", "label": "c"})
+        run.assert_not_called()
+        parent, running, args, _ = table[str(os.getpid())]
+        self.assertEqual(parent, str(os.getppid()))
+        self.assertIn("python", args)
+        self.assertGreaterEqual(running, 0)
+        self.assertTrue(children[str(os.getppid())])
+        # From a root down: the parent and this process under it, not the whole host.
+        self.assertIn(str(os.getpid()), below)
+        self.assertLess(len(below), len(table))
 
 
 if __name__ == "__main__":

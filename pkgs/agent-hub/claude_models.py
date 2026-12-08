@@ -197,7 +197,8 @@ class ClaudeModels:
                     # that is not this model's recommended default. Preserve
                     # the session's effort when the new model supports it.
                     default = effort if effort in levels else levels[0] if levels else None
-                    models.append({'id':row['id'], 'label':row['label'], 'efforts':levels, 'default_effort':default})
+                    # (The picker's own words for the row, "Most capable", for a client's menu.)
+                    models.append({'id':row['id'], 'label':row['label'], 'description':row['description'], 'efforts':levels, 'default_effort':default})
                 self.catalog = {key:models}
             if change:
                 choice = next((row for row in models if row['id'] == change.get('model')), None)

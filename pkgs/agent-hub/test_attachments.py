@@ -147,11 +147,11 @@ class ImageTests(unittest.TestCase):
         with patch.object(self.hub, 'lookup', return_value=(config,agent)), \
              patch.object(self.hub, 'local_preview', return_value={'messages':[message]}), \
              patch('server.fork_message', return_value=branch) as fork, \
-             patch.object(bridge, 'run', side_effect=['%99','']) as run:
+             patch.object(bridge, 'run', side_effect=['','%99','']) as run:
             self.hub.local_action({'type':'fork','agent_id':agent['id'],'message_id':'message','message':'New caption'})
         self.assertEqual(fork.call_args.args[0]['text'], wire)
         import shlex
-        command = shlex.split(run.call_args_list[0].args[1][-1])
+        command = shlex.split(next(c.args[1] for c in run.call_args_list if c.args[1][0] in ('new-window', 'new-session'))[-1])
         self.assertEqual(command[:5], ['codex','resume',branch,'--image',paths[0]])
         self.assertEqual(command[-2], '--')
         self.assertIn('New caption', command[-1])

@@ -94,10 +94,11 @@ class ArchiveTests(unittest.TestCase):
         self.assertFalse(self.index.history_source(str(self.path), [{'id':first['message_id'],'role':'assistant'}])['earlier'])
 
     def test_claude_history_crosses_working_directory_changes_without_losing_messages(self):
-        path = self.claude / 'project' / (str(uuid.uuid4())+'.jsonl'); path.parent.mkdir()
+        # A subfolder stays the same session in the live view; an unrelated folder starts a new one.
+        path = self.claude / 'project' / (str(uuid.uuid4())+'.jsonl'); path.parent.mkdir(); other = self.root / 'other'
         records = [{'type':'assistant','uuid':str(uuid.uuid4()),'cwd':str(cwd),'timestamp':f'2026-01-01T10:00:0{i}Z',
                     'message':{'role':'assistant','content':[{'type':'text','text':f'Result number {i}'}]}}
-                   for i,cwd in enumerate((self.project,self.root,self.project))]
+                   for i,cwd in enumerate((self.project,other,self.project))]
         path.write_text(''.join(json.dumps(row)+'\n' for row in records)); self.refresh()
         with patch.object(self.index.parser, 'claude_root', self.claude.resolve()):
             _, live = self.index.parser.read_claude(path, True)
@@ -105,7 +106,7 @@ class ArchiveTests(unittest.TestCase):
         source = self.index.history_source(str(path), live)
         page = self.index.conversation(source['session'],source['anchor'],'before',source['generation'])
         self.assertEqual([m['text'] for m in page['messages']],['Result number 0','Result number 1'])
-        self.assertEqual([m['cwd'] for m in page['messages']],[str(self.project),str(self.root)])
+        self.assertEqual([m['cwd'] for m in page['messages']],[str(self.project),str(other)])
 
     def test_append_restart_partial_write_and_replacement(self):
         self.records += [self.message('Baseline evidence', 1)]
