@@ -41,6 +41,8 @@ if tool == "Bash":
         block("no tmux display-message; surface attention through the status bar")
     if re.search(r"__NV_PRIME_RENDER_OFFLOAD=1|__GLX_VENDOR_LIBRARY_NAME=nvidia|__EGL_VENDOR_LIBRARY_FILENAMES=[^ ]*nvidia", c):
         block("keep the NVIDIA dGPU asleep: headless and test runs use the Intel iGPU only")
+    if re.search(r"\bread\b[^;&|]*<\s*/dev/zero", c):
+        block("read < /dev/zero never waits (no newline): it spins a core. Wait with timeout N tail -f /dev/null or the Monitor tool")
     if re.search(r"prime\.sync|prime-select\s+nvidia", c):
         block("razy stays on PRIME offload")
 
