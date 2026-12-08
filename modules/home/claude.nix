@@ -23,18 +23,40 @@
     permissions.defaultMode = "auto";
     theme = "custom:snappy";
     editorMode = "vim";
-    model = "opus";
-    effortLevel = "high";
+    model = "claude-opus-5-5[1m]";
+    effortLevel = "medium";
     modelSettings = {
       claude-fable-5-1.effortLevel = "low";
-      claude-opus-5-5.effortLevel = "high";
+      claude-opus-5-5.effortLevel = "medium";
     };
     feedbackDrafts = "off";
+    # The spinner shimmer redraws every 50 ms while an agent works, and each
+    # frame goes through tmux, ghostty and gnome-shell: pausing the panes and
+    # ghostty each cut the battery draw by ~2 W.
+    prefersReducedMotion = true;
     # Keep the full-screen view but leave the mouse to tmux, so drags select
     # and copy through tmux as everywhere else. tmux turns the wheel into
     # Claude's ctrl+y / ctrl+e scroll keys (tmux.conf).
     env.CLAUDE_CODE_DISABLE_MOUSE = "1";
   };
+  registerGuard = pkgs.writers.writePython3 "register-claude-guard" {} ''
+    import json
+    import os
+    import sys
+
+    path, cmd = sys.argv[1], sys.argv[2]
+    with open(path) as fh:
+        settings = json.load(fh)
+    groups = settings.setdefault("hooks", {}).get("PreToolUse") or []
+    groups = [g for g in groups if cmd not in json.dumps(g)]
+    groups.insert(0, {"matcher": "Bash|Edit|Write|MultiEdit",
+                      "hooks": [{"type": "command", "command": cmd}]})
+    settings["hooks"]["PreToolUse"] = groups
+    with open(path + ".tmp", "w") as fh:
+        json.dump(settings, fh, indent=2)
+        fh.write("\n")
+    os.replace(path + ".tmp", path)
+  '';
   mergeSettings = pkgs.writers.writePython3 "merge-claude-settings" {} ''
     import json
     import os
@@ -134,6 +156,9 @@
           # stay bound as fallbacks.
           "ctrl+x g" = "scroll:top";
           "ctrl+x shift+g" = "scroll:bottom";
+          # The easy one: End is Fn+Right on the Blade, and ctrl+c / escape are
+          # taken (interrupt, cancel). tmux binds C-q only after its prefix.
+          "ctrl+q" = "scroll:bottom";
           "end" = "scroll:bottom";
           "home" = "scroll:top";
           "ctrl+e" = "scroll:lineDown";
@@ -152,6 +177,7 @@
           "ctrl+v" = "scroll:halfPageDown";
           "ctrl+x g" = "scroll:top"; # same leader as in Scroll
           "ctrl+x shift+g" = "scroll:bottom";
+          "ctrl+q" = "scroll:bottom"; # as in Scroll
           "ctrl+e" = "scroll:lineDown"; # displaces transcript:toggleShowAll
           "ctrl+y" = "scroll:lineUp";
           "a" = "transcript:toggleShowAll"; # new home for it
@@ -231,6 +257,19 @@ in {
     source = ./claude-global.md;
     force = true;
   };
+
+  # The standing rules as a PreToolUse guard (no pkill -f, port 8765 is the
+  # real agent-hub, no stash in nix-config, no tmux display-message, dGPU
+  # asleep, ledger ticks only through scripts/ledger): enforced, not
+  # remembered. Registered beside claude-notify's hooks, idempotently.
+  home.file.".claude/hooks/guard.py" = {
+    source = ./claude-guard.py;
+    executable = true;
+  };
+  home.activation.registerClaudeGuard = lib.hm.dag.entryAfter ["mergeClaudeSettings"] ''
+    run ${registerGuard} ${lib.escapeShellArg "${config.home.homeDirectory}/.claude/settings.json"} \
+      ${lib.escapeShellArg "${config.home.homeDirectory}/.claude/hooks/guard.py"}
+  '';
 
   home.activation.mergeClaudeSettings = lib.hm.dag.entryAfter ["writeBoundary"] ''
     run ${mergeSettings} ${lib.escapeShellArg "${config.home.homeDirectory}/.claude/settings.json"} \
