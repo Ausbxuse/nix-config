@@ -1,6 +1,6 @@
-"""Editing your last message to a Claude agent: Claude Code's rewind (Esc Esc, then "Restore
+"""Editing a message to a Claude agent: Claude Code's rewind (Esc Esc, then "Restore
 conversation"), driven from its screen. The conversation goes back to just before that message
-(its answer goes too; the files it changed stay), and the new words are sent in its place.
+(what came after it goes too; the files it changed stay), and the new words are sent in its place.
 
 Each step waits to see the screen it expects and stops otherwise, leaving the menu closed: keys
 are never sent into a screen that isn't the one they're meant for.
@@ -55,13 +55,41 @@ def same(row, was):
 
 def edit_last(connection, agent, was, text):
     """Sends [text] in place of the agent's last message [was] (stopped first if it's still at it)."""
+    return edit_at(connection, agent, was, text, 0)
+
+
+def climb(connection, pane, was, nth, limit=80):
+    """Moves the rewind list's highlight up from "(current)" to the row [was] that has [nth]
+    rows of the same words after it (0: the last such), checking each row it lands on. The
+    row's text, or None when the list ran out or stopped moving first."""
+    seen, prev = 0, '(current)'
+    for _ in range(limit):
+        keys(connection, pane, 'Up')
+        s = wait(connection, pane, lambda s: (selected(s) or prev) != prev, 1.5)
+        row = s and selected(s)
+        if not row:
+            return None
+        prev = row
+        if same(row, was):
+            if seen == nth:
+                return row
+            seen += 1
+    return None
+
+
+def edit_at(connection, agent, was, text, nth=0):
+    """Sends [text] in place of the earlier message [was] of the agent (stopped first if it's
+    still at it): the conversation goes back to just before it and the turns after it are
+    dropped. [nth]: how many messages with the same words come after it (0: the last one)."""
+    if not isinstance(nth, int) or isinstance(nth, bool) or not 0 <= nth <= 200:
+        raise bridge.BridgeError('Which of the repeated messages to edit is missing.')
     if not isinstance(text, str) or not text.strip() or len(text) > 12000 or '\x00' in text:
         raise bridge.BridgeError('Write between 1 and 12,000 characters.')
     if not isinstance(was, str) or not was.strip():
         raise bridge.BridgeError('Which message to edit is missing.')
     current = bridge.verify_agent(connection, agent)
     if current.get('runtime') != 'claude':
-        raise bridge.BridgeError("Only a Claude agent's last message can be edited here.")
+        raise bridge.BridgeError("Only a Claude agent's messages can be edited here.")
     pane = current['pane']
     # (Vim mode: typing, it's in insert mode, and the Escapes below leave it; it's put back after.)
     inserting = '-- INSERT --' in screen(connection, pane)
@@ -86,11 +114,9 @@ def edit_last(connection, agent, was, text):
     if not opened:
         raise bridge.BridgeError("Claude's rewind didn't open; nothing was changed.")
     try:
-        # It opens on "(current)"; one up is your last message.
-        keys(connection, pane, 'Up')
-        s = wait(connection, pane, lambda s: (selected(s) or '(current)') != '(current)', 1.5)
-        if not s or not same(selected(s), was):
-            raise bridge.BridgeError('Your last message there isn\'t the one shown here; nothing was changed. Refresh and try again.')
+        # It opens on "(current)"; up from there are your messages, the last first.
+        if climb(connection, pane, was, nth) is None:
+            raise bridge.BridgeError('That message isn\'t in Claude\'s list the way it is shown here; nothing was changed. Refresh and try again.')
         keys(connection, pane, 'Enter')
         s = wait(connection, pane, lambda s: CONFIRM.search(s) is not None, 2)
         choice = s and re.search(r'^\s*(?:❯\s*)?(\d)\.\s+Restore conversation\s*$', s, re.M)
