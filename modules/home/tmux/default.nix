@@ -8,6 +8,18 @@
   # background restore also inherits their output pipe, delaying the first
   # client until all saved panes have been restored. Keep plugin order, but
   # start the whole chain as one tmux background job after loading the config.
+  # Continuum without its systemd writer: @continuum-boot made it write its own
+  # tmux.service whenever none was linked (a boot before Home Manager relinked ours).
+  # That unit's ExecStop is `tmux kill-server`, and with TMUX_TMPDIR imported later it
+  # killed the MAIN server (2026-12-07 23:08: a duplicate server on /tmp was shut
+  # down, systemd ran the stale unit's ExecStop, every pane died). Ours is the only one.
+  continuum = pkgs.tmuxPlugins.continuum.overrideAttrs (o: {
+    postInstall = (o.postInstall or "") + ''
+      for f in $out/share/tmux-plugins/continuum/scripts/handle_tmux_automatic_start/systemd_{enable,disable}.sh; do
+        printf '#!/usr/bin/env bash\n# home-manager owns tmux.service\nexit 0\n' > "$f"
+      done
+    '';
+  });
   initializeTmuxPlugins = pkgs.writeShellScript "initialize-tmux-plugins" ''
     set -eu
 
@@ -25,12 +37,43 @@
 
     ${pkgs.tmuxPlugins.sensible.rtp}
     ${pkgs.tmuxPlugins.resurrect.rtp}
-    ${pkgs.tmuxPlugins.continuum.rtp}
+    ${continuum.rtp}
+    # Continuum prepends its autosave check to status-right, a #() job tmux
+    # would rerun every second; tmux-autosave.timer saves instead. Restore and
+    # the boot service are Continuum's still.
+    tmux source-file "$HOME/.config/tmux/theme-$theme.conf"
     # Custom bindings take precedence over plugin defaults (notably C-r).
     tmux source-file ${./tmux.conf}
     tmux set-option -g @tmux-plugins-ready 1
   '';
-  continuumSaveScript = "${builtins.dirOf pkgs.tmuxPlugins.continuum.rtp}/scripts/continuum_save.sh";
+  reloadTmux = ''
+    if ${config.programs.tmux.package}/bin/tmux has-session 2>/dev/null; then
+      theme=$(${config.programs.tmux.package}/bin/tmux show-environment -g TMUX_COLOR_SCHEME 2>/dev/null | ${pkgs.coreutils}/bin/cut -d= -f2)
+      case "$theme" in light|dark) ;; *) theme=dark ;; esac
+      ${config.programs.tmux.package}/bin/tmux source-file "$HOME/.config/tmux/tmux.conf" \; \
+        source-file "$HOME/.config/tmux/theme-$theme.conf" || true
+    fi
+  '';
+  # For the units beside tmux.service: its server (TMUX_TMPDIR) and this tmux.
+  tmuxScript = name: cmd:
+    pkgs.writeShellScript name ''
+      export PATH="${config.programs.tmux.package}/bin:${config.home.profileDirectory}/bin:$HOME/.local/bin:$PATH"
+      ${cmd}
+    '';
+  tmuxLoop = description: cmd: {
+    Unit = {
+      Description = description;
+      After = ["tmux.service"];
+    };
+    Service = {
+      Environment = "TMUX_TMPDIR=%t";
+      ExecStart = "${tmuxScript "tmux-loop" cmd}";
+      Restart = "always";
+      RestartSec = 5;
+    };
+    Install.WantedBy = ["default.target"];
+  };
+  continuumSaveScript ="${builtins.dirOf continuum.rtp}/scripts/continuum_save.sh";
 
   # Registers claude-notify.sh for the lifecycle hooks it handles, merging
   # into ~/.claude/settings.json without disturbing anything else there (the
@@ -154,7 +197,10 @@ in {
       Type = "oneshot";
       RemainAfterExit = true;
       Environment = "TMUX_TMPDIR=%t";
+      # TMUX_TMPDIR in the script too: the unit's Environment missing (an older unit
+      # loaded at boot) put the server on /tmp's socket, where no terminal looks
       ExecStart = "${withPath "tmux-start" ''
+        export TMUX_TMPDIR="''${TMUX_TMPDIR:-''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"
         ${config.programs.tmux.package}/bin/tmux has-session 2>/dev/null ||
           exec ${config.programs.tmux.package}/bin/tmux new-session -d
       ''}";
@@ -163,6 +209,10 @@ in {
     };
     Install.WantedBy = ["default.target"];
   };
+  # tmux-continuum writes its own tmux.service when it finds none (@continuum-boot), as it did
+  # between a removed unit and the next switch, and Home Manager then refused to replace it.
+  xdg.configFile."systemd/user/tmux.service".force = pkgs.stdenv.hostPlatform.isLinux;
+  xdg.configFile."systemd/user/default.target.wants/tmux.service".force = pkgs.stdenv.hostPlatform.isLinux;
 
   systemd.user.services.tmux-battery-time = {
     Unit = {
@@ -181,10 +231,56 @@ in {
     };
   };
 
-  xdg.configFile."tmux/theme-dark.conf".source = ./theme-dark.conf;
-  xdg.configFile."tmux/theme-light.conf".source = ./theme-light.conf;
+  # The status bar's readings and agent states, and Continuum's autosave, from
+  # long-lived processes and a timer rather than #() jobs in status-right: tmux
+  # reruns a job whenever it redraws the bar in a new second, so with agents at
+  # work each ran every second, about 100 processes a second between them
+  # (28 November, razy on battery). Same server socket as tmux.service.
+  systemd.user.services.tmux-status-info = lib.mkIf pkgs.stdenv.hostPlatform.isLinux (tmuxLoop "tmux status bar readings" "exec ${pkgs.bash}/bin/bash ${./status-info.sh}");
+  # Where agent-hub runs, its scan tells tmux what the hooks miss (pkgs/agent-hub server.py
+  # tell_tmux), so this second scan of every agent each second (a third of a core) is off.
+  systemd.user.services.tmux-workbench-sync = lib.mkIf (pkgs.stdenv.hostPlatform.isLinux && !(config.services.agent-hub.enable or false)) (
+    tmuxLoop "tmux workbench agent states" "exec $HOME/.local/bin/tmux/workbench.sh status-loop"
+  );
+  systemd.user.services.tmux-autosave = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
+    Unit.Description = "Save tmux sessions (tmux-resurrect), as Continuum did every 5 minutes";
+    Service = {
+      Type = "oneshot";
+      Environment = "TMUX_TMPDIR=%t";
+      ExecStart = "${tmuxScript "tmux-autosave" ''
+        tmux has-session 2>/dev/null || exit 0
+        exec ${builtins.dirOf pkgs.tmuxPlugins.resurrect.rtp}/scripts/save.sh quiet
+      ''}";
+    };
+  };
+  systemd.user.timers.tmux-autosave = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
+    Unit.Description = "Save tmux sessions every 5 minutes";
+    Timer = {
+      OnActiveSec = "5min";
+      OnUnitActiveSec = "5min";
+    };
+    Install.WantedBy = ["timers.target"];
+  };
+
+  # A running server keeps the old config across a switch. The theme watcher
+  # re-sources only theme-*.conf, whose window formats name options set in
+  # tmux.conf (@wb-window-label), so a new theme on an old config drew every
+  # window name empty. Reload both, the theme last, as prefix+r would.
+  xdg.configFile."tmux/tmux.conf".onChange = reloadTmux;
+  xdg.configFile."tmux/theme-dark.conf" = {
+    source = ./theme-dark.conf;
+    onChange = reloadTmux;
+  };
+  xdg.configFile."tmux/theme-light.conf" = {
+    source = ./theme-light.conf;
+    onChange = reloadTmux;
+  };
   home.file.".local/bin/tmux/workbench.sh" = {
     source = ./workbench.sh;
+    executable = true;
+  };
+  home.file.".local/bin/tmux/pair-toggle.sh" = {
+    source = ./pair-toggle.sh;
     executable = true;
   };
   home.file.".local/bin/tmux/agent-bar.sh" = {
@@ -221,10 +317,6 @@ in {
   };
   home.file.".local/bin/tmux/client-origin.sh" = {
     source = ./client-origin.sh;
-    executable = true;
-  };
-  home.file.".local/bin/tmux/server-sensors.sh" = {
-    source = ./server-sensors.sh;
     executable = true;
   };
   home.file.".local/bin/agent-resurrect" = {
@@ -863,8 +955,17 @@ in {
         set -g @continuum-restore 'on'
         set -g @continuum-save-interval '5'
         set -g @continuum-save-script '${continuumSaveScript}'
+        # On: continuum then leaves an enabled tmux.service alone (off would run `systemctl
+        # --user disable tmux` at every config load). Whenever none is there, it writes its
+        # own, which the force below lets a switch replace.
         set -g @continuum-boot 'on'
         set -g @continuum-boot-options 'ghostty'
+        # If continuum still writes its own tmux.service (at boot, tmux read this config
+        # before Home Manager relinked the unit: 2026-12-07 its server came up on
+        # /tmp/tmux-1000 without TMUX_TMPDIR, restored every session there, and the first
+        # terminal restored them all AGAIN on /run/user/1000 — each claude ran twice), its
+        # server still starts on the socket every terminal uses (%t, %U: systemd's).
+        set -g @continuum-systemd-start-cmd '-S %t/tmux-%U/default new-session -d'
 
         set -g status-interval 2
         # Keep the window list fixed when the left/right segments change width.
