@@ -32,6 +32,9 @@ if tool == "Bash":
     nixcfg = "nix-config" in cwd or "nix-config" in c
     if nixcfg and re.search(r"\bgit\b[^;&|]*\b(stash|reset\s+--hard|clean\s+-\w*f|checkout\s+--\s+\.|restore\s+\.)", c):
         block("nix-config has a dirty tree: no stash/reset/clean; compare via file copies or a scratch worktree")
+    main = cwd.rstrip("/") == "/home/zhenyu/src/public/valerie" or re.search(r"cd\s+(~|/home/zhenyu)/src/public/valerie(\s|&|;|$)", c)
+    if main and re.search(r"\bgit\s+(checkout|switch)\s+(-q\s+)?(-[bcB]\s+|-qb\s+)?(agent|task|batch)/", c):
+        block("valerie's main checkout stays on master (merge-ship needs it): work in a worktree, git worktree add ../valerie-wt/NAME -b agent/NAME master")
     if re.search(at + r"tmux\b[^;&|]*\bkill-server\b", c, re.M):
         block("no tmux kill-server: 2026-12-07 killing a duplicate server set off a stale unit's ExecStop that killed his main server; ask him to do it")
     if re.search(at + r"tmux\s+display-message(?![^;&|]*\s-p\b)", c, re.M):
