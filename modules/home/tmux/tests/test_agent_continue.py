@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "agent-continue.py")
@@ -45,11 +46,17 @@ CASES = {
 }
 
 
-def write(d, name, entries):
+def iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def write(d, name, entries, at=None):
+    """Write a transcript; every entry is stamped `at` (epoch, default now) unless it has a timestamp."""
     p = os.path.join(d, name)
+    stamp = iso(time.time() if at is None else at)
     with open(p, "w") as f:
         for e in entries:
-            f.write(json.dumps(e) + "\n")
+            f.write(json.dumps({"timestamp": stamp, **e}) + "\n")
     return p
 
 
@@ -138,7 +145,7 @@ SPINNER_AGENT = FAKE_AGENT.replace("printf '────", "printf '✶ Ponderin
 class Busy(unittest.TestCase):
     """An interrupted transcript in one pane; only the busy rule decides."""
 
-    def run_one(self, agent_src, hub_url, hub=None, hub_state=None):
+    def run_one(self, agent_src, hub_url, hub=None, hub_state=None, at=None, shutdown=None):
         with tempfile.TemporaryDirectory(dir="/tmp") as d:
             tmux, stop_tmux = private_tmux(d)
             fake = os.path.join(d, "bin", "claude")
@@ -148,10 +155,11 @@ class Busy(unittest.TestCase):
             os.chmod(fake, 0o755)
             proj = os.path.join(d, "claude", "projects", "p")
             os.makedirs(proj)
-            write(proj, SID + ".jsonl", CASES["pending tool_use"][0])
+            write(proj, SID + ".jsonl", CASES["pending tool_use"][0], at)
             env = dict(os.environ, AGENT_CONTINUE_TMUX=" ".join(tmux), CLAUDE_CONFIG_DIR=os.path.join(d, "claude"),
                        CODEX_HOME=os.path.join(d, "codex"), AGENT_CONTINUE_STATE=os.path.join(d, "state"),
-                       AGENT_CONTINUE_HUB=hub_url)
+                       AGENT_CONTINUE_HUB=hub_url,
+                       AGENT_CONTINUE_SHUTDOWN=str(time.time() if shutdown is None else shutdown))
             log = os.path.join(d, "a.log")
             open(log, "w").close()
             try:
@@ -193,6 +201,29 @@ class Busy(unittest.TestCase):
         self.assertNotIn("sent continue", out)
 
 
+class Age(unittest.TestCase):
+    """Only interruptions by the previous shutdown are continued."""
+
+    def test_unit(self):
+        shut, now = 1_000_000.0, 1_100_000.0
+        self.assertIsNone(ac.too_old(shut - 60, shut, now))
+        self.assertEqual(ac.too_old(shut - 3 * 86400, shut, now), "interrupted 3 d before the shutdown")
+        self.assertIsNone(ac.too_old(now - 3600, None, now))
+        self.assertIn("ago", ac.too_old(now - 13 * 3600, None, now))
+        self.assertIsNotNone(ac.too_old(None, shut, now))
+
+    def test_right_before_shutdown_sends(self):
+        shut = time.time() - 3600
+        got, out = Busy().run_one(FAKE_AGENT, dead_url(), at=shut - 120, shutdown=shut)
+        self.assertEqual(got, "continue\n", out)
+
+    def test_three_days_older_skips(self):
+        shut = time.time() - 3600
+        got, out = Busy().run_one(FAKE_AGENT, dead_url(), at=shut - 3 * 86400, shutdown=shut)
+        self.assertEqual(got, "", out)
+        self.assertIn("interrupted 3 d before the shutdown: skip", out)
+
+
 class LiveTmux(unittest.TestCase):
     def test_sends_once_to_the_interrupted_pane(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as d:
@@ -210,7 +241,7 @@ class LiveTmux(unittest.TestCase):
             write(proj, done_sid + ".jsonl", CASES["finished"][0])
             env = dict(os.environ, AGENT_CONTINUE_TMUX=" ".join(tmux), CLAUDE_CONFIG_DIR=os.path.join(d, "claude"),
                        CODEX_HOME=os.path.join(d, "codex"), AGENT_CONTINUE_STATE=os.path.join(d, "state"),
-                       AGENT_CONTINUE_HUB=dead_url())
+                       AGENT_CONTINUE_HUB=dead_url(), AGENT_CONTINUE_SHUTDOWN=str(time.time()))
             logs = {}
             try:
                 for name, sid in (("int", SID), ("fin", done_sid)):

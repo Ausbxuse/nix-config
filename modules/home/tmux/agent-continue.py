@@ -8,6 +8,9 @@
 #           "[Request interrupted by user...]" means he stopped it: skip.
 #   codex:  the last task_started has no task_complete/turn_aborted after it
 #           (turn_aborted is Esc: skip).
+# Only interruptions BY THE SHUTDOWN count: the last entry must be at most 30 min
+# before the previous boot's last journal entry (journalctl --list-boots), or,
+# if that is unknown, within the last 12 h. Older ones are left alone.
 # A marker per session id (~/.local/state/agent-continue/<id>) holds the last
 # entry already continued, so a later restore never re-sends for it.
 #
@@ -19,7 +22,8 @@
 #
 # Usage: agent-continue [--timeout SECONDS] [-n|--dry-run]
 # Env: AGENT_CONTINUE_TMUX (default "tmux"), CLAUDE_CONFIG_DIR, CODEX_HOME,
-#      AGENT_CONTINUE_STATE, AGENT_CONTINUE_HUB (default http://127.0.0.1:8765).
+#      AGENT_CONTINUE_STATE, AGENT_CONTINUE_SHUTDOWN (epoch seconds of the previous
+#      shutdown, overrides journalctl), AGENT_CONTINUE_HUB (default http://127.0.0.1:8765).
 import glob
 import json
 import os
@@ -29,6 +33,7 @@ import socket
 import subprocess
 import sys
 import time
+from datetime import datetime
 import urllib.request
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -44,6 +49,50 @@ STATE = os.environ.get(
     "AGENT_CONTINUE_STATE",
     os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "agent-continue"),
 )
+
+
+SHUTDOWN_WINDOW = 30 * 60
+FALLBACK_WINDOW = 12 * 3600
+
+
+def previous_shutdown():
+    """Epoch seconds of the previous boot's last journal entry, or None."""
+    env = os.environ.get("AGENT_CONTINUE_SHUTDOWN")
+    if env is not None:
+        try:
+            return float(env)
+        except ValueError:
+            return None
+    try:
+        boots = json.loads(subprocess.run(["journalctl", "--list-boots", "-o", "json"], capture_output=True,
+                                          text=True, timeout=10).stdout)
+        return next(b["last_entry"] / 1e6 for b in boots if b.get("index") == -1)
+    except (OSError, ValueError, StopIteration, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def parse_ts(ts):
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def age_text(seconds):
+    return f"{seconds / 86400:.0f} d" if seconds >= 86400 else f"{seconds / 3600:.0f} h" if seconds >= 3600 else f"{seconds / 60:.0f} min"
+
+
+def too_old(ts, shutdown, now):
+    """None if the interruption at `ts` is the shutdown's, else a skip reason."""
+    if ts is None:
+        return "interrupted at an unknown time"
+    if shutdown is not None:
+        if shutdown - ts > SHUTDOWN_WINDOW:
+            return f"interrupted {age_text(shutdown - ts)} before the shutdown"
+        return None
+    if now - ts > FALLBACK_WINDOW:
+        return f"interrupted {age_text(now - ts)} ago (shutdown time unknown)"
+    return None
 
 
 def log(msg):
@@ -66,6 +115,9 @@ def _content(entry):
     return c if isinstance(c, list) else []
 
 
+LAST_TS = {}  # transcript path -> epoch of the entry its state was decided from
+
+
 def claude_state(path):
     """('interrupted'|'finished'|'user-interrupted', key of the last entry)."""
     last = None
@@ -77,6 +129,7 @@ def claude_state(path):
         last = e
     if last is None:
         return "finished", ""
+    LAST_TS[path] = parse_ts(last.get("timestamp"))
     key = last.get("uuid", "")
     blocks = _content(last)
     kinds = {b.get("type") for b in blocks if isinstance(b, dict)}
@@ -103,6 +156,7 @@ def codex_state(path):
         t = p.get("type")
         if t == "task_started":
             state, key = "interrupted", p.get("turn_id") or e.get("timestamp") or str(i)
+            LAST_TS[path] = parse_ts(e.get("timestamp"))
         elif t == "task_complete":
             state = "finished"
         elif t == "turn_aborted":
@@ -196,6 +250,7 @@ def main(argv):
             return 2
         i += 1
     os.makedirs(STATE, exist_ok=True)
+    shutdown = previous_shutdown()
     deadline = time.monotonic() + timeout
     seen, pending = set(), {}
     while True:
@@ -216,6 +271,8 @@ def main(argv):
             done = open(marker(sid)).read().strip() if os.path.exists(marker(sid)) else None
             if state != "interrupted":
                 log(f"{pane} {kind} {sid}: {state}, skip")
+            elif (why := too_old(LAST_TS.get(path), shutdown, time.time())):
+                log(f"{pane} {kind} {sid}: {why}: skip")
             elif done == key:
                 log(f"{pane} {kind} {sid}: interrupted, already continued ({key}), skip")
             else:
