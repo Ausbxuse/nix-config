@@ -1,0 +1,50 @@
+--- a/kernel-open/nvidia/nv-pci.c
++++ b/kernel-open/nvidia/nv-pci.c
+@@ -36,6 +36,10 @@
+ #include <linux/completion.h>
+ #include <linux/iommu.h>
+ #include <linux/kthread.h>
++#include <linux/fs.h>
++#include <linux/fs_struct.h>
++#include <linux/path.h>
++#include <linux/version.h>
+ 
+ #include <linux/clk.h>
+ #include <linux/device.h>
+@@ -422,6 +426,27 @@
+ #endif
+ }
+ 
++#if NV_FILESYSTEM_ACCESS_AVAILABLE
++/*
++ * Since Linux 7.3 kthreads start in an empty nullfs root, so the nv-probe
++ * kthread can't see /sys: look the path up from userspace init's root.
++ */
++static struct file *nv_open_sysfs_path(const char *filename)
++{
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
++    struct path root;
++    struct file *file;
++
++    get_fs_root(userspace_init_fs, &root);
++    file = file_open_root(&root, filename, O_RDONLY, 0);
++    path_put(&root);
++    return file;
++#else
++    return filp_open(filename, O_RDONLY, 0);
++#endif
++}
++#endif
++
+ static void nv_get_pci_sysfs_config
+ (
+     struct pci_dev *pci_dev,
+@@ -439,7 +464,7 @@
+                    NV_PCI_SLOT_NUMBER(pci_dev));
+     if (ret > 0 && ret < sizeof(filename))
+     {
+-        struct file *file = filp_open(filename, O_RDONLY, 0);
++        struct file *file = nv_open_sysfs_path(filename);
+         if (!IS_ERR(file))
+         {
+ #if defined(NV_SEQ_READ_ITER_PRESENT)

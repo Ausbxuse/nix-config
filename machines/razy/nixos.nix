@@ -136,6 +136,10 @@ in {
 
   services.xserver.videoDrivers = ["modesetting" "nvidia"];
 
+  # Video decode on the Intel GPU (VA-API, iHD). Without it Firefox decoded every video in software:
+  # a YouTube lecture kept its RDD process at ~30% of a core (8 December, on battery).
+  hardware.graphics.extraPackages = [pkgs.intel-media-driver];
+
   # Make the internal panel available before requesting the LUKS password.
   # A text prompt also avoids animating the firmware framebuffer throughout
   # an unattended encrypted boot, before normal laptop power policy starts.
@@ -188,7 +192,18 @@ in {
   # and the docked GNOME renderer. Without preservation, resume produced Xid 13
   # shader faults and display flip timeouts. Use the open driver's kernel
   # notifier while retaining fine-grained runtime power management on battery.
-  hardware.nvidia.package = lib.mkForce config.boot.kernelPackages.nvidiaPackages.latest;
+  # On Linux 7.3 the driver can't open the GPU's sysfs config from its probe thread and
+  # silently gives up runtime D3 ("Not supported": the GPU never slept). Drop the patch when
+  # it stops applying or a release fixes NVIDIA/open-gpu-kernel-modules#1507.
+  hardware.nvidia.package = lib.mkForce (let
+    latest = config.boot.kernelPackages.nvidiaPackages.latest;
+  in
+    latest
+    // {
+      open = latest.open.overrideAttrs (old: {
+        patches = (old.patches or []) ++ [./nvidia-rtd3-linux-7.3.patch];
+      });
+    });
   hardware.nvidia.powerManagement.enable = lib.mkForce true;
   hardware.nvidia.powerManagement.finegrained = lib.mkForce true;
   hardware.nvidia.powerManagement.kernelSuspendNotifier = lib.mkForce true;
@@ -208,6 +223,12 @@ in {
   # devices directly. The main TLP service remains enabled and continues to
   # apply the normal AC/battery profile while the machine is awake.
   systemd.services.tlp-sleep.wantedBy = lib.mkForce [];
+
+  # The internal keyboard is a USB device, which TLP leaves out of autosuspend like any input
+  # device: its USB controller then never powers down, and the chip's lowest idle state needs it
+  # off. Allowed, it sleeps 2 s after the last key and wakes on the next (7 December, desktop
+  # frozen on battery: 5.13 -> 4.53 W, the platform's lowest state 2.3 -> 6.8% of the time).
+  services.tlp.settings.USB_ALLOWLIST = "1532:02e0";
 
   # powerManagement has no commands configured on this host, but its empty
   # sleep-actions shell was delayed alongside tlp-sleep on every battery
@@ -383,15 +404,19 @@ in {
       Restart = "always";
       RestartSec = "5s";
     };
+    # Woken by the kernel's power_supply events, and every minute in case the
+    # inhibitor died; the check itself uses only shell builtins (a cat per
+    # supply every 2 s was ~2 processes a second around the clock).
     script = ''
       set -eu
 
       ac_power_connected() {
-        for type in /sys/class/power_supply/*/type; do
-          [ -r "$type" ] || continue
-          [ "$(cat "$type")" = Mains ] || continue
-          online="$(dirname "$type")/online"
-          [ -r "$online" ] && [ "$(cat "$online")" = 1 ] && return 0
+        local type online
+        for t in /sys/class/power_supply/*/type; do
+          read -r type <"$t" 2>/dev/null || continue
+          [ "$type" = Mains ] || continue
+          read -r online <"''${t%/type}/online" 2>/dev/null || continue
+          [ "$online" = 1 ] && return 0
         done
         return 1
       }
@@ -406,7 +431,7 @@ in {
       }
       trap stop_inhibitor EXIT INT TERM
 
-      while true; do
+      apply() {
         if ac_power_connected; then
           if [ -z "$inhibitor_pid" ] || ! kill -0 "$inhibitor_pid" 2>/dev/null; then
             inhibitor_pid=""
@@ -421,7 +446,13 @@ in {
         else
           stop_inhibitor
         fi
-        sleep 2
+      }
+
+      # Listen first, then look, so a change in between isn't missed.
+      exec 3< <(udevadm monitor --udev --subsystem-match=power_supply)
+      while :; do
+        apply
+        read -r -t 60 _ <&3 || [ $? -gt 128 ] || exit 1
       done
     '';
   };
@@ -465,9 +496,31 @@ in {
     }
   ];
 
+  # The external monitor's brightness over DDC/CI (the ddcutil extension in home.nix): /dev/i2c-*
+  # for the i2c group. ddcutil skips non-display buses such as the touchpad's DesignWare ones.
+  hardware.i2c.enable = true;
+
+  # The SD card reader (Realtek USB, 0bda:0329) was asked for a card every 2 s (the kernel's
+  # default media polling), so it never autosuspended: awake for all 21 hours of one uptime. Every
+  # 30 s, and asleep 1 s after each look rather than the SCSI layer's 15 s, it sleeps ~95% of the
+  # time; an inserted card still shows up within 30 s. The delay is set from the disk's own
+  # add/change event (device/…), which comes after sd's probe has set its 15 s.
+  services.udev.extraRules = ''
+    ACTION=="add|change", SUBSYSTEM=="block", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="0329", ATTR{events_poll_msecs}="30000"
+    ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="0329", ATTR{device/power/autosuspend_delay_ms}="1000"
+  '';
+
+  # Plover (steno on the laptop's own keyboard, home.nix): on Wayland it reads the keyboards
+  # itself (/dev/input, the input group) and types its output through /dev/uinput. The input
+  # group lets any of your processes read keystrokes, as Plover must.
+  hardware.uinput.enable = true;
+
   hardware.openrazer.enable = true;
   hardware.openrazer.users = [const.username];
-  users.users.${const.username}.linger = true;
+  users.users.${const.username} = {
+    linger = true;
+    extraGroups = [config.hardware.i2c.group "input" "uinput"];
+  };
 
   # You collect what's sent to razy through Tailscale yourself (`tailscale file get`, by
   # valkrie-receive in home.nix), not only root.
