@@ -10,6 +10,10 @@
 # Enter or l opens that agent, r renames it (the usual rename prompt,
 # prefilled), and Esc, q, h or Ctrl+C return to the current agent.
 # Redraws only when something changed.
+#
+# One tmux call a second while on screen; a hidden list asks every
+# $hidden_poll seconds, and tmux.conf's hooks wake the lists (USR1) when a
+# window comes into view.
 set -uo pipefail
 
 tmux_bin="${TMUX_BIN:-tmux}"
@@ -17,16 +21,18 @@ pane="${TMUX_PANE:?agent-bar must run inside tmux}"
 
 printf '\e[?25l'
 trap 'printf "\e[?25h"' EXIT
+hidden_poll="${AGENT_BAR_HIDDEN_POLL:-10}"
 redraw=1
-trap 'redraw=1' WINCH
+trap 'redraw=1' WINCH USR1
 
 sel="" sel_window=""
 ids=() agents=()
 
-# One row; plain text decides the cut, so colour codes never count.
+# One row, appended to $out (no subshell per row); plain text decides the
+# cut, so colour codes never count.
 row() {
   local selected="$1" mark="$2" index="$3" name="$4" state="$5" manual="$6" bell="$7" summary="$8" width="$9"
-  local colour word head plain rest
+  local colour word head plain rest pad
 
   if [[ -n "$manual" ]]; then
     colour=8 word=idle
@@ -42,20 +48,21 @@ row() {
   # Generic summaries only repeat the state.
   case "$summary" in "$word" | "$state" | ready | working | done | idle) summary="" ;; esac
 
-  head="$(printf '%s%2s %-12.12s ● %-7s' "$mark" "$index" "$name" "$word")"
+  printf -v head '%s%2s %-12.12s ● %-7s' "$mark" "$index" "$name" "$word"
   head="${head:0:width}"
   rest=$((width - ${#head} - 1))
   if ((rest > 0)) && [[ -n "$summary" ]]; then summary="${summary:0:rest}"; else summary=""; fi
   plain="$head${summary:+ $summary}"
+  printf -v pad '%*s' $((width - ${#plain})) ''
 
   # The highlighted row is plain reverse video, like any list selection.
   if [[ "$selected" == 1 ]]; then
-    printf '\e[7m%s%*s\e[27m' "$plain" $((width - ${#plain})) ''
+    out+=$'\e[7m'"$plain$pad"$'\e[27m'
     return
   fi
-  printf '%s\e[3%sm%s\e[39m' "${head:0:16}" "$colour" "${head:16}"
-  [[ -n "$summary" ]] && printf ' \e[90m%s\e[39m' "$summary"
-  printf '%*s' $((width - ${#plain})) ''
+  out+="${head:0:16}"$'\e[3'"$colour"m"${head:16}"$'\e[39m'
+  [[ -n "$summary" ]] && out+=$' \e[90m'"$summary"$'\e[39m'
+  out+="$pad"
 }
 
 # tmux's own rename prompt, so the workbench rename hooks run as usual. The
@@ -93,17 +100,23 @@ trap 'sel="$self" redraw=1; focus_agent "$self"' INT
 self=""
 last=""
 while :; do
-  info="$("$tmux_bin" display -p -t "$pane" '#{window_id}|#{session_name}|#{window_active}|#{session_attached}|#{pane_width}' 2>/dev/null)" || exit 0
+  # This pane's place and its session's windows, in one tmux call.
+  reply="$("$tmux_bin" display -p -t "$pane" '#{window_id}|#{session_name}|#{window_active}|#{session_attached}|#{pane_width}' \; \
+    list-windows -t "$pane" -F '#{window_id}|#{window_index}|#{window_name}|#{@agent-state}|#{@agent-manual-idle}|#{window_bell_flag}|#{@agent-summary}|#{@task-root}' 2>/dev/null)" || exit 0
+  info="${reply%%$'\n'*}"
+  list=""
+  [[ "$reply" == *$'\n'* ]] && list="${reply#*$'\n'}"
   IFS='|' read -r self session active attached width <<<"$info"
 
-  # Hidden lists keep drawing so a window switch shows them already current;
-  # the highlight returns to this window whenever it is not on screen.
+  # Hidden lists keep drawing, less often, and are woken when shown; the
+  # highlight returns to this window whenever it is not on screen.
+  wait=1
   if [[ "$active" != 1 || "$attached" == 0 ]]; then
     [[ "$sel" == "$self" ]] || redraw=1
     sel="$self"
+    wait="$hidden_poll"
   fi
   if :; then
-    list="$("$tmux_bin" list-windows -t "$session" -F '#{window_id}|#{window_index}|#{window_name}|#{@agent-state}|#{@agent-manual-idle}|#{window_bell_flag}|#{@agent-summary}|#{@task-root}' 2>/dev/null)"
     if ((redraw)) || [[ "$list|$width|$sel" != "$last" ]]; then
       redraw=0
       ids=()
@@ -119,14 +132,15 @@ while :; do
         [[ "$id" == "$self" ]] && mark="▸"
         [[ "$id" == "$sel" ]] && selected=1
         [[ "$bell" == 1 ]] || bell=""
-        out+="$(row "$selected" "$mark" "$index" "$name" "$state" "$manual" "$bell" "$summary" "$width")"$'\e[K\n'
+        row "$selected" "$mark" "$index" "$name" "$state" "$manual" "$bell" "$summary" "$width"
+        out+=$'\e[K\n'
       done <<<"$list"
       printf '%s\e[J' "${out%$'\n'}"
     fi
   fi
 
   key=""
-  if IFS= read -rsn1 -t 1 key; then
+  if IFS= read -rsn1 -t "$wait" key; then
     if [[ "$key" == $'\e' ]]; then
       rest=""
       IFS= read -rsn2 -t 0.02 rest || true

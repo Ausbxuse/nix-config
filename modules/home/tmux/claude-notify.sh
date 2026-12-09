@@ -8,16 +8,24 @@
 # mark. Claude hooks own its lifecycle state; Codex uses the same hook format
 # and workbench.sh also reads its transcript for input requests and aborts
 # (see sync_agent_states).
+#
+# It runs on every tool call, so it reads with shell builtins, and a call
+# that changes nothing (already working, same transcript) asks tmux once and
+# stops there.
 set -euo pipefail
 
 [[ -n "${TMUX_PANE:-}" ]] || exit 0
 command -v tmux >/dev/null 2>&1 || exit 0
 
 payload=""
-[[ -t 0 ]] || payload="$(cat || true)"
+[[ -t 0 ]] || IFS= read -r -d '' payload || true
 
+# A top-level string field: the first occurrence, as the event's own fields
+# come before tool_input (which may quote anything).
 json_field() {
-  printf '%s' "$payload" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+  local re='"'"$1"'"[[:space:]]*:[[:space:]]*"([^"]*)"'
+  [[ "$payload" =~ $re ]] && printf '%s' "${BASH_REMATCH[1]}"
+  return 0
 }
 
 event="$(json_field hook_event_name)"
@@ -30,15 +38,20 @@ event="$(json_field hook_event_name)"
 owner_pid=""
 pid="$$"
 for _ in 1 2 3 4 5 6; do
-  pid="$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)"
+  stat="" comm=""
+  read -r stat <"/proc/$pid/stat" 2>/dev/null || true
+  read -ra fields <<<"${stat##*) }"
+  pid="${fields[1]:-}"
   [[ -n "$pid" && "$pid" != 0 && "$pid" != 1 ]] || break
-  case "$(cat "/proc/$pid/comm" 2>/dev/null || true)" in
+  read -r comm <"/proc/$pid/comm" 2>/dev/null || true
+  case "$comm" in
     claude* | .claude* | codex* | .codex* | node) owner_pid="$pid"; break ;;
   esac
 done
 [[ -n "$owner_pid" ]] || owner_pid="$PPID"
 
-registered="$(tmux show-options -wqv -t "$TMUX_PANE" @agent-hook-pid 2>/dev/null || true)"
+IFS=$'\037' read -r registered current_state current_summary current_file \
+  <<<"$(tmux display -p -t "$TMUX_PANE" $'#{@agent-hook-pid}\037#{@agent-state}\037#{@agent-summary}\037#{@agent-session-file}' 2>/dev/null || true)" || true
 if [[ -n "$registered" && "$registered" != "$owner_pid" && -d "/proc/$registered" ]]; then
   exit 0
 fi
@@ -88,17 +101,23 @@ case "$event" in
     ;;
 esac
 
+# Nothing to change: this agent already holds the window, at work, on this transcript.
+transcript="$(json_field transcript_path)"
+if [[ "$state" == running && "$current_state" == running && "$current_summary" == working &&
+  "$registered" == "$owner_pid" && (-z "$transcript" || "$transcript" == "$current_file") ]]; then
+  exit 0
+fi
+
 if [[ "$event" != SessionEnd ]]; then
   tmux set-option -w -t "$TMUX_PANE" @agent-hook-pid "$owner_pid" 2>/dev/null || true
   # The hook knows the exact transcript, including two agents in one cwd.
-  transcript="$(json_field transcript_path)"
   if [[ -n "$transcript" && -f "$transcript" ]]; then
     previous="$(tmux show-options -wqv -t "$TMUX_PANE" @agent-session-file 2>/dev/null || true)"
     if [[ "$transcript" != "$previous" ]]; then
       tmux set-option -w -t "$TMUX_PANE" @agent-session-file "$transcript" 2>/dev/null || true
       tmux set-option -w -t "$TMUX_PANE" -u @agent-session-sig 2>/dev/null || true
     fi
-    tmux set-option -w -t "$TMUX_PANE" @agent-session-scan "$(date +%s)" 2>/dev/null || true
+    tmux set-option -w -t "$TMUX_PANE" @agent-session-scan "$EPOCHSECONDS" 2>/dev/null || true
   fi
 fi
 

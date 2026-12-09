@@ -15,24 +15,27 @@ fail() {
   exit 1
 }
 
+# The helpers below run every second in status-loop, so they use builtins
+# rather than mkdir, date and tr processes where they can.
 ensure_preview_dir() {
-  mkdir -p "$preview_dir"
+  [[ -d "$preview_dir" ]] || mkdir -p "$preview_dir"
 }
 
 ensure_event_dir() {
-  mkdir -p "$event_dir"
+  [[ -d "$event_dir" ]] || mkdir -p "$event_dir"
 }
 
 ensure_sync_dir() {
-  mkdir -p "$sync_dir"
+  [[ -d "$sync_dir" ]] || mkdir -p "$sync_dir"
 }
 
 now_epoch() {
-  date +%s
+  printf '%s\n' "$EPOCHSECONDS"
 }
 
 now_millis() {
-  date +%s%3N
+  local us="${EPOCHREALTIME//[!0-9]/}"
+  printf '%s\n' "${us:0:${#us}-3}"
 }
 
 sync_interval_ms() {
@@ -415,7 +418,8 @@ heal_workbench_window() {
 }
 
 safe_key() {
-  printf '%s' "$1" | tr -c '[:alnum:]_.:-' '_'
+  local LC_ALL=C
+  printf '%s' "${1//[!a-zA-Z0-9_.:-]/_}"
 }
 
 event_file_for_session() {
@@ -598,33 +602,29 @@ descendant_pids() {
 }
 
 codex_session_for_pane() {
-  local pane="$1" root_pid pid fd target best="" best_mtime=0 mtime preferred
+  local pane="$1" root_pid pid target best="" preferred
 
   root_pid="$("$tmux_bin" display -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)"
   [[ -n "$root_pid" ]] || return 0
   preferred="$(window_option "$pane" @agent-session-file)"
 
+  # One find per process lists its open transcripts (a readlink per fd was a
+  # process each).
   while IFS= read -r pid; do
     [[ -n "$pid" ]] || continue
-    for fd in "/proc/$pid/fd/"*; do
-      [[ -e "$fd" ]] || continue
-      target="$(readlink "$fd" 2>/dev/null || true)"
+    while IFS= read -r target; do
       case "$target" in
-        "$HOME"/.codex/sessions/*.jsonl)
+        "${CODEX_HOME:-$HOME/.codex}"/sessions/*.jsonl)
           # A shared app-server can hold transcripts for several panes. Keep
           # this pane's known session instead of taking another pane's newest.
           if [[ "$target" == "$preferred" ]]; then
             printf '%s\n' "$target"
             return 0
           fi
-          mtime="$(stat -c %Y "$target" 2>/dev/null || printf '0')"
-          if ((mtime >= best_mtime)); then
-            best="$target"
-            best_mtime="$mtime"
-          fi
+          [[ -z "$best" || ! "$best" -nt "$target" ]] && best="$target"
           ;;
       esac
-    done
+    done < <(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 -lname "${CODEX_HOME:-$HOME/.codex}/sessions/*.jsonl" -printf '%l\n' 2>/dev/null || true)
   done < <(descendant_pids "$root_pid")
 
   [[ -z "$best" ]] || printf '%s\n' "$best"
@@ -696,33 +696,61 @@ codex_state_from_session() {
   printf '%s\t%s\t%s\n' "$state" "$summary" "${updated:-$(now_epoch)}"
 }
 
+# The last non-blank lines of a pane's capture (tmux capture-pane arguments
+# after the count), into $capture, without sed and tail processes.
+pane_tail() {
+  local count="$1" line
+  local -a lines=()
+  shift
+  capture=""
+  while IFS= read -r line; do
+    [[ "$line" =~ ^[[:space:]]*$ ]] || lines+=("$line")
+  done < <("$tmux_bin" capture-pane "$@" 2>/dev/null || true)
+  ((${#lines[@]})) || return 0
+  ((${#lines[@]} > count)) && lines=("${lines[@]: -count}")
+  printf -v capture '%s\n' "${lines[@]}"
+  capture="${capture%$'\n'}"
+}
+
+# Whether any line of $2 matches the extended regex $1, as grep -E would.
+any_line_matches() {
+  local line
+  while IFS= read -r line; do
+    [[ "$line" =~ $1 ]] && return 0
+  done <<<"$2"
+  return 1
+}
+
 codex_state_from_pane() {
   local pane="$1" capture lowered footer updated
 
   [[ -n "$pane" ]] || return 0
   # Only inspect the visible UI. Tool output and scrollback often quote these
   # same phrases, so an unanchored match can keep a finished turn "running".
-  capture="$("$tmux_bin" capture-pane -pJ -t "$pane" 2>/dev/null | sed '/^[[:space:]]*$/d' | tail -n 32 || true)"
+  pane_tail 32 -pJ -t "$pane"
   [[ -n "$capture" ]] || return 0
 
-  updated="$(now_epoch)"
+  updated="$EPOCHSECONDS"
   lowered="${capture,,}"
   # Browser/site permissions use a single-field MCP form: "enter to submit",
   # unlike multi-field questions' "submit answer/all". Match the live footer
   # (also when wrapped), ahead of any working indicator behind the dialog.
   # Restrict this to footer lines so quoted instructions and scrollback do not
   # keep the window orange after the user has answered.
-  footer="$(printf '%s\n' "$lowered" | tail -n 6)"
+  footer="$lowered"
+  local -a footer_lines
+  mapfile -t footer_lines <<<"$lowered"
+  ((${#footer_lines[@]} > 6)) && printf -v footer '%s\n' "${footer_lines[@]: -6}" && footer="${footer%$'\n'}"
   if [[ "$footer" == *"esc to cancel"* ]] &&
-    printf '%s\n' "$footer" | grep -Eq '^[[:space:]]*(enter to submit( (answer|all))?|press enter to confirm)([[:space:]]+(\||or)[[:space:]]|[[:space:]]*$)'; then
+    any_line_matches '^[[:space:]]*(enter to submit( (answer|all))?|press enter to confirm)([[:space:]]+(\||or)[[:space:]]|[[:space:]]*$)' "$footer"; then
     printf 'waiting\tneeds attention\t%s\n' "$updated"
     return
   fi
-  if printf '%s\n' "$lowered" | grep -qE '^[[:space:]]*(› )?(approval requested:|needs your approval|do you want to approve|would you like to (run|apply))|^[[:space:]]*.*enter to submit (answer|all)'; then
+  if any_line_matches '^[[:space:]]*(› )?(approval requested:|needs your approval|do you want to approve|would you like to (run|apply))|^[[:space:]]*.*enter to submit (answer|all)' "$lowered"; then
     printf 'waiting\tneeds attention\t%s\n' "$updated"
-  elif printf '%s\n' "$lowered" | grep -qE '^[[:space:]]*• .*esc to interrupt'; then
+  elif any_line_matches '^[[:space:]]*• .*esc to interrupt' "$lowered"; then
     printf 'running\tworking\t%s\n' "$updated"
-  elif printf '%s\n' "$lowered" | grep -qE '^[[:space:]]*› '; then
+  elif any_line_matches '^[[:space:]]*› ' "$lowered"; then
     printf 'idle\tready\t%s\n' "$updated"
   fi
 }
@@ -748,17 +776,15 @@ claude_session_for_pane() {
   dir="$(claude_projects_dir)/$slug"
   [[ -d "$dir" ]] || return 0
 
+  # The newest (the last of equals), by test's -nt rather than a stat each.
   for file in "$dir"/*.jsonl; do
     [[ -f "$file" ]] || continue
-    mtime="$(stat -c %Y "$file" 2>/dev/null || printf '0')"
-    if ((mtime >= best_mtime)); then
-      best="$file"
-      best_mtime="$mtime"
-    fi
+    [[ -z "$best" || ! "$best" -nt "$file" ]] && best="$file"
   done
   [[ -n "$best" ]] || return 0
 
-  cwd="$(sed -n 's/.*"cwd":"\([^"]*\)".*/\1/p' "$best" 2>/dev/null | head -n 1 || true)"
+  # The first cwd only: sed stops there rather than reading the whole transcript.
+  cwd="$(sed -n 's/.*"cwd":"\([^"]*\)".*/\1/p;T;q' "$best" 2>/dev/null || true)"
   [[ -z "$cwd" || "$cwd" == "$path" ]] || return 0
 
   printf '%s\n' "$best"
@@ -813,19 +839,65 @@ claude_state_from_session() {
   printf '%s\t%s\t%s\n' "$state" "$summary" "${updated:-$(now_epoch)}"
 }
 
+# Panes' current commands from the latest sync pass (agent_kind_for_pane),
+# and each session's stamp file.
+declare -A known_pane_command=() sync_stamp_file=() claude_tail_fd=() claude_interrupt_ts=()
+
+# Whether a window's transcript changed since this was last asked for it: a
+# marker file stamped before each read, so a write during the read still
+# counts next time.
+transcript_changed() {
+  local marker="$sync_dir/window-${1#@}.seen"
+
+  [[ -n "$2" && -f "$2" ]] || return 1
+  [[ -e "$marker" && ! "$2" -nt "$marker" ]] && return 1
+  : >"$marker" 2>/dev/null || true
+  return 0
+}
+
 # Claude records an Esc interrupt in its transcript but fires no hook for it.
 # It counts only when newer than the last hook event (`since`): a prompt or tool
 # call after it fires a hook and clears it. The record shape, not the phrase,
 # is matched, so tool output that merely quotes the phrase (escaped JSON) does
 # not count.
 claude_interrupted_since() {
-  local file="$1" since="$2" line ts
+  local file="$1" since="$2" fd line ts i key
+  local -a lines
 
   [[ -n "$file" && -f "$file" && "$since" =~ ^[0-9]+$ ]] || return 1
-  line="$(tail -n "${WORKBENCH_CLAUDE_TAIL_LINES:-400}" "$file" 2>/dev/null |
-    grep -F '"content":[{"type":"text","text":"[Request interrupted by user' | tail -n 1 || true)"
-  [[ "$line" =~ \"timestamp\":\"([^\"]+)\" ]] || return 1
-  ts="$(date -d "${BASH_REMATCH[1]}" +%s 2>/dev/null || true)"
+  # The first look reads the transcript's end; later ones read only what was appended since, from
+  # a descriptor held open across passes, with builtins. A tail | grep for every working agent
+  # every second was nearly all of this loop's processes (27 a second, a quarter of a core).
+  fd="${claude_tail_fd[$file]-}"
+  if [[ -z "$fd" ]]; then
+    if ((${#claude_tail_fd[@]} >= 48)); then
+      for key in "${!claude_tail_fd[@]}"; do
+        fd="${claude_tail_fd[$key]}"
+        exec {fd}<&-
+      done
+      claude_tail_fd=() claude_interrupt_ts=()
+    fi
+    exec {fd}<"$file" 2>/dev/null || return 1
+    claude_tail_fd[$file]="$fd"
+    mapfile -t -u "$fd" lines
+    line="$(tail -n "${WORKBENCH_CLAUDE_TAIL_LINES:-400}" "$file" 2>/dev/null |
+      grep -F '"content":[{"type":"text","text":"[Request interrupted by user' || true)"
+    line="${line##*$'\n'}"
+  else
+    mapfile -t -u "$fd" lines
+    line=""
+    for ((i = ${#lines[@]} - 1; i >= 0; i--)); do
+      if [[ "${lines[i]}" == *'"content":[{"type":"text","text":"[Request interrupted by user'* ]]; then
+        line="${lines[i]}"
+        break
+      fi
+    done
+  fi
+  if [[ "$line" =~ \"timestamp\":\"([^\"]+)\" ]]; then
+    ts="$(date -d "${BASH_REMATCH[1]}" +%s 2>/dev/null || true)"
+    [[ "$ts" =~ ^[0-9]+$ ]] && claude_interrupt_ts[$file]="$ts"
+  fi
+  ts="${claude_interrupt_ts[$file]-}"
   [[ "$ts" =~ ^[0-9]+$ ]] && ((ts >= since))
 }
 
@@ -841,10 +913,10 @@ claude_state_from_pane() {
   local pane="$1" capture lowered updated
 
   [[ -n "$pane" ]] || return 0
-  capture="$("$tmux_bin" capture-pane -pJ -S -40 -t "$pane" 2>/dev/null | sed '/^[[:space:]]*$/d' | tail -n 32 || true)"
+  pane_tail 32 -pJ -S -40 -t "$pane"
   [[ -n "$capture" ]] || return 0
 
-  updated="$(now_epoch)"
+  updated="$EPOCHSECONDS"
   lowered="${capture,,}"
   case "$lowered" in
     *"do you want"* | *"don't ask again"* | *"no, and tell claude"*)
@@ -859,14 +931,46 @@ claude_state_from_pane() {
   esac
 }
 
+# A shell pane's agent kind, as "command|kind|when" per pane: working it out
+# walks the pane's processes and reads transcripts, so status-loop keeps it
+# for as long as transcripts are trusted (WORKBENCH_SESSION_RESCAN_SECS), or
+# until the pane runs another command.
+declare -A agent_kind_cache=()
+
+cached_agent_kind() {
+  local entry="${agent_kind_cache[$1]-}" kind
+
+  [[ "$entry" == "$2|"* ]] || return 1
+  ((EPOCHSECONDS - ${entry##*|} < ${WORKBENCH_SESSION_RESCAN_SECS:-30})) || return 1
+  kind="${entry#*|}"
+  printf '%s\n' "${kind%|*}"
+}
+
+# Fills agent_kind_cache in the calling shell; agent_kind_for_pane runs in
+# command substitutions, whose assignments would be lost.
+cache_agent_kind() {
+  local pane="$1" command="${known_pane_command[$1]-}"
+
+  case "$command" in
+    claude | claude-raw | .claude-unwrapped | codex | codex-raw) return 0 ;;
+  esac
+  cached_agent_kind "$pane" "$command" >/dev/null && return 0
+  agent_kind_cache[$pane]="$command|$(agent_kind_for_pane "$pane")|$EPOCHSECONDS"
+}
+
 agent_kind_for_pane() {
   local pane="$1" command
 
-  command="$("$tmux_bin" display -p -t "$pane" '#{pane_current_command}' 2>/dev/null || true)"
+  if [[ -n "${known_pane_command[$pane]+set}" ]]; then
+    command="${known_pane_command[$pane]}"
+  else
+    command="$("$tmux_bin" display -p -t "$pane" '#{pane_current_command}' 2>/dev/null || true)"
+  fi
   case "$command" in
     claude | claude-raw | .claude-unwrapped) printf 'claude\n' ;;
     codex | codex-raw) printf 'codex\n' ;;
     *)
+      cached_agent_kind "$pane" "$command" && return 0
       # Shelling out from the agent pane changes pane_current_command, so fall
       # back to transcript resolution. Codex is probed first: it holds an open
       # fd, which proves codex is live in this pane, whereas a Claude
@@ -912,16 +1016,24 @@ agent_state_from_pane() {
 sync_agent_states() {
   local session="${1:-}" stamp now last throttle window pane file state summary updated
   local current_state current_summary current_updated current_scan rescan_after needs_scan changed=0
-  local file_sig current_sig pane_state pane_summary pane_updated hook_pid hook_command resume_grace scanned_file
+  local file_sig current_sig pane_state pane_summary pane_updated hook_pid hook_command resume_grace scanned_file list
 
   [[ -n "$session" ]] || session="$(current_session 2>/dev/null || true)"
   [[ -n "$session" ]] || return 0
 
-  throttle="$(sync_interval_ms)"
+  # status-loop calls this every second: no subshells for what it always passes.
+  throttle="${WORKBENCH_SYNC_INTERVAL_MS:-}"
+  [[ "$throttle" =~ ^[1-9][0-9]*$ ]] || throttle="$(sync_interval_ms)"
   ensure_sync_dir
-  stamp="$sync_dir/$(safe_key "$session").stamp"
-  now="$(now_millis)"
-  last="$(cat "$stamp" 2>/dev/null || printf '0')"
+  stamp="${sync_stamp_file[$session]-}"
+  if [[ -z "$stamp" ]]; then
+    stamp="$sync_dir/$(safe_key "$session").stamp"
+    sync_stamp_file[$session]="$stamp"
+  fi
+  now="${EPOCHREALTIME//[!0-9]/}"
+  now="${now:0:${#now}-3}"
+  last=0
+  [[ -r "$stamp" ]] && { read -r last <"$stamp" || last=0; }
   resume_grace="${WORKBENCH_RESUME_GRACE_MS:-0}"
   if [[ "$last" =~ ^[0-9]+$ && "$last" -gt 0 && "$resume_grace" =~ ^[0-9]+$ && "$resume_grace" -gt 0 ]] &&
     ((now - last > 10000)); then
@@ -935,28 +1047,40 @@ sync_agent_states() {
   fi
   printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
 
+  # Every window's options and every pane's command in one tmux call (the
+  # windows' lines start with @, the panes' with %), so a pass over windows
+  # whose hooks own their state starts no other process.
+  list="$("$tmux_bin" list-windows -t "$session" -F $'#{window_id}\037#{@agent-pane}\037#{@agent-state}\037#{@agent-summary}\037#{@agent-updated}\037#{@agent-session-file}\037#{@agent-session-scan}\037#{@agent-session-sig}\037#{@agent-hook-pid}' \; \
+    list-panes -a -F $'#{pane_id}\037#{pane_current_command}' 2>/dev/null || true)"
+  known_pane_command=()
+  while IFS=$'\037' read -r pane hook_command; do
+    [[ "$pane" == %* ]] && known_pane_command[$pane]="$hook_command"
+  done <<<"$list"
+
   # A non-whitespace separator preserves empty options, including a missing
   # summary/session file; Bash's tab IFS would shift all the following fields.
-  while IFS=$'\037' read -r window pane current_state current_summary current_updated file current_scan current_sig; do
-    [[ -n "$window" && -n "$pane" ]] || continue
-    pane_exists "$pane" || continue
+  while IFS=$'\037' read -r window pane current_state current_summary current_updated file current_scan current_sig hook_pid; do
+    [[ "$window" == @* && -n "$pane" ]] || continue
+    [[ -n "${known_pane_command[$pane]+set}" ]] || continue
 
     # Both Codex and Claude use the lifecycle hook. Only Claude needs this
     # interrupt fallback; parsing Codex's prompt as Claude can incorrectly
     # mark a working Codex session idle. Codex transcripts also carry input
     # requests and aborts that its Stop/UserPromptSubmit hooks do not cover.
-    hook_pid="$(window_option "$window" @agent-hook-pid)"
     if [[ -n "$hook_pid" ]]; then
       if [[ -d "/proc/$hook_pid" ]]; then
-        hook_command="$(cat "/proc/$hook_pid/comm" 2>/dev/null || true)"
+        hook_command=""
+        read -r hook_command <"/proc/$hook_pid/comm" 2>/dev/null || true
         if [[ "$hook_command" == *codex* ]]; then
           # Discard an old Claude transcript cached before switching agents.
           [[ "$file" != *"/.claude/projects/"* ]] || file=""
         else
           # Hooks own Claude's state; only an interrupt needs detecting. The
           # screen cannot tell it apart from work: the input prompt is always
-          # drawn and the spinner text varies.
+          # drawn and the spinner text varies. Its transcript is only read
+          # again once it has changed.
           if [[ "$current_state" == running || "$current_state" == waiting ]] &&
+            transcript_changed "$window" "$file" &&
             claude_interrupted_since "$file" "$current_updated"; then
             set_agent_state_options "$window" blocked interrupted "$(now_epoch)"
             changed=1
@@ -968,12 +1092,17 @@ sync_agent_states() {
       fi
     fi
 
+    cache_agent_kind "$pane"
+
     # A valid cached transcript is read every status update; rediscovering it
     # recursively walks pane descendants and every open fd, so do that much
     # less often. Lifecycle hooks and pane scraping still update state now.
     rescan_after="${WORKBENCH_SESSION_RESCAN_SECS:-30}"
+    # A window whose search found no transcript searches again every 10 s, not every second:
+    # two such windows (a Codex session, an idle one) were most of this loop's processes.
+    [[ -n "$file" ]] || rescan_after="${WORKBENCH_SESSION_RESCAN_EMPTY_SECS:-10}"
     needs_scan=0
-    if [[ -z "$file" || ! -f "$file" || ! "$current_scan" =~ ^[0-9]+$ ]]; then
+    if [[ -n "$file" && ! -f "$file" ]] || [[ ! "$current_scan" =~ ^[0-9]+$ ]]; then
       needs_scan=1
     elif ((now / 1000 - current_scan >= rescan_after)); then
       needs_scan=1
@@ -1042,7 +1171,7 @@ sync_agent_states() {
         ;;
     esac
     changed=1
-  done < <("$tmux_bin" list-windows -t "$session" -F $'#{window_id}\037#{@agent-pane}\037#{@agent-state}\037#{@agent-summary}\037#{@agent-updated}\037#{@agent-session-file}\037#{@agent-session-scan}\037#{@agent-session-sig}' 2>/dev/null || true)
+  done <<<"$list"
 
   if ((changed)); then
     bump_event "$session"
@@ -2051,6 +2180,34 @@ status_sync() {
   fi
 }
 
+# status_sync for every session someone is looking at, once a second, from one
+# long-lived process (tmux-workbench-sync.service). As a status-right #() job
+# it was a new bash reading this file on every bar redraw, about once a
+# second per client, and a full pass started some 80 processes.
+status_loop() {
+  local interval="${WORKBENCH_STATUS_LOOP_SECS:-1}" sleep_fd sessions session seen
+
+  # A forkless sleep: read times out on a pipe nobody writes to.
+  exec {sleep_fd}<> <(:)
+  while :; do
+    if sessions="$("$tmux_bin" list-clients -F '#{client_session}' 2>/dev/null)"; then
+      seen=" "
+      while IFS= read -r session; do
+        while [[ "$session" == *-terms ]]; do
+          session="${session%-terms}"
+        done
+        [[ -n "$session" && "$seen" != *" $session "* ]] || continue
+        seen+="$session "
+        # Just under the loop's period, so no pass is skipped as too soon.
+        WORKBENCH_SYNC_INTERVAL_MS="${WORKBENCH_STATUS_SYNC_INTERVAL_MS:-$((interval * 1000 - 100))}" \
+          WORKBENCH_RESUME_GRACE_MS="${WORKBENCH_STATUS_RESUME_GRACE_MS:-5000}" \
+          sync_agent_states "$session" >/dev/null 2>&1 || true
+      done <<<"$sessions"
+    fi
+    read -rt "$interval" -u "$sleep_fd" _ || true
+  done
+}
+
 cmd="${1:-}"
 shift || true
 
@@ -2130,6 +2287,9 @@ case "$cmd" in
   status-sync)
     status_sync
     ;;
+  status-loop)
+    status_loop
+    ;;
   recover-restored)
     recover_restored_workbench
     ;;
@@ -2165,6 +2325,7 @@ commands:
   state STATE [summary]
   summary
   status-sync
+  status-loop
   recover-restored
   heal-all
 EOF

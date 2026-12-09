@@ -16,6 +16,7 @@ set -euo pipefail
 tmux_bin="${TMUX_BIN:-tmux}"
 resurrect_dir="${TMUX_RESURRECT_DIR:-$HOME/.local/share/tmux/resurrect}"
 claude_home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+codex_home="${CODEX_HOME:-$HOME/.codex}"
 claude_flake="github:sadjow/claude-code-nix"
 codex_flake="github:sadjow/codex-cli-nix"
 uuid_re='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
@@ -78,7 +79,7 @@ running_ids() {
     tr '\0' ' ' 2>/dev/null < "$proc/cmdline" | grep -oE "$uuid_re" || true
     for fd in "$proc"/fd/*; do
       fd="$(readlink "$fd" 2>/dev/null || true)"
-      [[ "$fd" == */.codex/sessions/*.jsonl ]] && grep -oE "$uuid_re" <<<"${fd##*/}"
+      [[ "$fd" == "$codex_home"/sessions/*.jsonl ]] && grep -oE "$uuid_re" <<<"${fd##*/}"
     done
   done
   for proc in "$claude_home"/sessions/*.json; do

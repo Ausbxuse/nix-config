@@ -21,8 +21,14 @@ agent_bar="${AGENT_BAR:-$HOME/.local/bin/tmux/agent-bar.sh}"
 min_side=30
 
 # Hooks fire in bursts; one run at a time, or two would each add a side shell.
+# At most one more waits: it starts once the run before it is done and sees
+# the burst's final state, so later arrivals have nothing to add (a window
+# switch queued six full runs).
+exec 8>"${XDG_RUNTIME_DIR:-/tmp}/tmux-reading-width.queue"
+flock -n 8 || exit 0
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/tmux-reading-width.lock"
 flock 9
+flock -u 8
 
 max_cols="$("$tmux_bin" show -gqv @reading-width)"
 [[ "$max_cols" =~ ^[0-9]+$ ]] || max_cols=80
@@ -32,10 +38,15 @@ max_mm="$("$tmux_bin" show -gqv @reading-width-mm)"
 # Millimetres per pixel of the local panel: EDID width (cm) over its widest mode.
 panel_mm_per_px() {
   local edid cm px
+  local status=""
   for edid in /sys/class/drm/card*-*/edid; do
-    [[ "$(cat "${edid%/edid}/status" 2>/dev/null)" == connected ]] || continue
-    cm="$(od -An -tu1 -j21 -N1 "$edid" 2>/dev/null | tr -d ' ')"
-    px="$(head -n1 "${edid%/edid}/modes" 2>/dev/null | cut -dx -f1)"
+    read -r status <"${edid%/edid}/status" 2>/dev/null || status=""
+    [[ "$status" == connected ]] || continue
+    cm="$(od -An -tu1 -j21 -N1 "$edid" 2>/dev/null)"
+    cm="${cm// /}"
+    px=""
+    read -r px <"${edid%/edid}/modes" 2>/dev/null || true
+    px="${px%%x*}"
     [[ "$cm" =~ ^[1-9][0-9]*$ && "$px" =~ ^[1-9][0-9]*$ ]] || continue
     awk -v cm="$cm" -v px="$px" 'BEGIN { printf "%.5f\n", cm * 10 / px }'
     return 0
