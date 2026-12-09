@@ -1,5 +1,4 @@
 import os
-import subprocess
 import tempfile
 import time
 import unittest
@@ -8,16 +7,11 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 import bridge
+from conftest import PrivateTmux
 from federation import Mesh
 from server import Hub
 
 A, B = f"hubtestA-{os.getpid()}", f"hubtestB-{os.getpid()}"
-
-
-def tmux(server, *args):
-    r = subprocess.run(["tmux", "-L", server, "-f", "/dev/null", *args], capture_output=True, text=True, check=False)
-    assert r.returncode == 0, r.stderr
-    return r.stdout
 
 
 class ExtraServerTest(unittest.TestCase):
@@ -27,13 +21,18 @@ class ExtraServerTest(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         claude = os.path.join(self.dir.name, "claude")  # (pane_current_command reads "claude")
         os.symlink("/bin/sh", claude)
-        for server in (A, B):
-            tmux(server, "new-session", "-d", "-s", "t", "-x", "100", "-y", "30",
-                 claude, "-c", f"echo MARKER-{server[7]}; read x")
+        self.servers = {name: PrivateTmux(name) for name in (A, B)}
+        # named_socket(B) resolves under B's private dir, as `tmux -L B` would with this TMUX_TMPDIR.
+        env = patch.dict(os.environ, TMUX_TMPDIR=self.servers[B].tmpdir)
+        env.start()
+        self.addCleanup(env.stop)
+        for name, server in self.servers.items():
+            server("new-session", "-d", "-s", "t", "-x", "100", "-y", "30",
+                   claude, "-c", f"echo MARKER-{name[7]}; read x")
 
     def tearDown(self):
-        for server in (A, B):  # only these private servers; the last session gone, each exits
-            subprocess.run(["tmux", "-L", server, "kill-session", "-t", "t"], capture_output=True)
+        for server in self.servers.values():
+            server.close()
         self.dir.cleanup()
 
     def test_sibling_server_agents_have_distinct_ids_and_own_previews(self):
@@ -44,7 +43,7 @@ class ExtraServerTest(unittest.TestCase):
             with hub.lock:
                 hub.connections.clear()
             local = {"id": "loc", "kind": "local", "label": "here", "target": "",
-                     "socket": tmux(A, "display-message", "-p", "#{socket_path}").strip()}
+                     "socket": self.servers[A]("display-message", "-p", "#{socket_path}").strip()}
             try:
                 with patch.object(hub, "agent_observation", return_value={}), \
                      patch.object(hub, "tell_tmux"), patch.object(hub.recovery, "observe"):

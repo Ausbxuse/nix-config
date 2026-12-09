@@ -76,11 +76,29 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$AC_LOG"; done
 """
 
 
+def private_tmux(d):
+    """tmux argv for a throwaway server whose socket is <d>/sock (never in the user's tmux dir),
+    and a stop() that kills its sessions (the server exits with the last) and removes the socket."""
+    sock = os.path.join(d, "sock")
+    tmux = ["tmux", "-S", sock, "-f", "/dev/null"]
+
+    def stop():
+        listed = subprocess.run(tmux + ["list-sessions", "-F", "#{session_id}"], capture_output=True, text=True)
+        for session in listed.stdout.split():
+            subprocess.run(tmux + ["kill-session", "-t", session], capture_output=True)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and subprocess.run(tmux + ["list-sessions"], capture_output=True).returncode == 0:
+            time.sleep(.05)
+        if os.path.exists(sock):
+            os.unlink(sock)
+
+    return tmux, stop
+
+
 class LiveTmux(unittest.TestCase):
     def test_sends_once_to_the_interrupted_pane(self):
-        sock = f"actest-{os.getpid()}"
-        tmux = ["tmux", "-L", sock, "-f", "/dev/null"]
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            tmux, stop_tmux = private_tmux(d)
             bindir = os.path.join(d, "bin")
             os.makedirs(bindir)
             fake = os.path.join(bindir, "claude")
@@ -108,8 +126,7 @@ class LiveTmux(unittest.TestCase):
                 out2 = run()
                 got = {k: open(v).read() for k, v in logs.items()}
             finally:
-                for name in ("int", "fin"):
-                    subprocess.run(tmux + ["kill-session", "-t", name], capture_output=True)
+                stop_tmux()
             self.assertEqual(got["int"], "continue\n", out1)
             self.assertEqual(got["fin"], "", out1)
             self.assertIn("sent continue", out1)

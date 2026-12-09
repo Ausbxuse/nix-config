@@ -1,34 +1,27 @@
 import os
-import subprocess
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
 import bridge
+from conftest import PrivateTmux
 from server import Hub
 
-SOCKET = f"hubtest-{os.getpid()}"
 INPLACE = "sleep 4; printf '\\0337\\033[1;1Hinplace-text\\0338'; sleep 600"
-
-
-def tmux(*args):
-    r = subprocess.run(["tmux", "-L", SOCKET, "-f", "/dev/null", *args], capture_output=True, text=True, check=False)
-    assert r.returncode == 0, r.stderr
-    return r.stdout
 
 
 class SignatureScanTest(unittest.TestCase):
     def setUp(self):
-        tmux("new-session", "-d", "-s", "t", "-x", "100", "-y", "30", "sh")
-        tmux("new-window", "-d", "-t", "t:1", "sh")
-        tmux("new-window", "-d", "-t", "t:2", "sh", "-c", INPLACE)
-        self.socket = tmux("display-message", "-p", "#{socket_path}").strip()
+        self.tmux = PrivateTmux()
+        self.tmux("new-session", "-d", "-s", "t", "-x", "100", "-y", "30", "sh")
+        self.tmux("new-window", "-d", "-t", "t:1", "sh")
+        self.tmux("new-window", "-d", "-t", "t:2", "sh", "-c", INPLACE)
+        self.socket = self.tmux("display-message", "-p", "#{socket_path}").strip()
         self.config = {"id": "sig", "kind": "local", "label": "here", "target": "", "socket": self.socket}
 
     def tearDown(self):
-        # Only this private server; the last session gone, it exits.
-        subprocess.run(["tmux", "-L", SOCKET, "kill-session", "-t", "t"], capture_output=True)
+        self.tmux.close()
 
     def run_hub(self, body):
         with tempfile.TemporaryDirectory() as directory:
@@ -36,16 +29,16 @@ class SignatureScanTest(unittest.TestCase):
             with hub.lock:
                 hub.connections.clear()  # (its own poller of the default server then ends)
             hub.signature_scan = True
-            panes = tmux("list-panes", "-a", "-F", "#{pane_id}").split()
+            panes = self.tmux("list-panes", "-a", "-F", "#{pane_id}").split()
             self.calls, self.lists, real_run = [], [], bridge.run
 
             def list_agents(config):
-                live = tmux("list-panes", "-a", "-F", "#{pane_id}").split()
+                live = self.tmux("list-panes", "-a", "-F", "#{pane_id}").split()
                 return [{"id": f"sig:{pane}", "pane": pane, "title": pane, "state": "idle", "cwd": "/"} for pane in live]
 
             def captures(config, requests):
                 self.calls.append([pane for pane, _ in requests])
-                return [tmux("capture-pane", "-p", "-t", pane) for pane, _ in requests]
+                return [self.tmux("capture-pane", "-p", "-t", pane) for pane, _ in requests]
 
             def run(config, args, **kw):
                 if args[:1] == ["list-panes"]:
@@ -79,7 +72,7 @@ class SignatureScanTest(unittest.TestCase):
         self.run_hub(body)
 
     def test_quiet_server_ten_seconds(self):
-        tmux("kill-window", "-t", "t:2")
+        self.tmux("kill-window", "-t", "t:2")
 
         def body(hub, panes):
             time.sleep(2.5)
@@ -94,7 +87,7 @@ class SignatureScanTest(unittest.TestCase):
         def body(hub, panes):
             time.sleep(2)
             self.calls.clear()
-            tmux("send-keys", "-t", panes[0], "printf pushed-text", "Enter")
+            self.tmux("send-keys", "-t", panes[0], "printf pushed-text", "Enter")
             deadline = time.monotonic() + 1.5  # one backed-off tick (5 x .25 s) and change
             while time.monotonic() < deadline and "pushed-text" not in self.agent(hub, panes[0]).get("preview", ""):
                 time.sleep(.02)
@@ -111,7 +104,7 @@ class SignatureScanTest(unittest.TestCase):
         def body(hub, panes):
             time.sleep(2)
             self.calls.clear()
-            tmux("kill-window", "-t", "t:1")
+            self.tmux("kill-window", "-t", "t:1")
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline and len(hub.connections["sig"]["agents"]) != 2:
                 time.sleep(.02)
