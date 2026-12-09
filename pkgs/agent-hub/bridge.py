@@ -204,9 +204,12 @@ def validate_connection(value):
 
 
 # Extra local tmux servers scanned beside the default one (`tmux -L <name>`): valerie runs its
-# workspace terminals on its own server. Their agents live on a sibling connection whose id is
-# "<local id>~<name>", so ids read "razy~valerie:%10:…" and never collide with the default
-# server's (pane ids repeat across servers); the default server's ids are unchanged.
+# workspace terminals on its own server. Each is polled as a
+# sibling connection "<local id>~<name>" (in memory, never listed as a host), but its agents
+# report the local connection's id and label, and their ids end in "~<name>"
+# ("razy:%10:224594:@9:293860~valerie", field `server`): pane ids repeat across servers, and a
+# worker may only report ids that start "<node>:" under its one connection
+# (federation.validate_worker_snapshot). Default-server ids are unchanged.
 EXTRA_SERVERS = tuple(filter(None, os.environ.get("AGENT_HUB_EXTRA_TMUX", "valerie").split(",")))
 
 
@@ -222,7 +225,8 @@ def named_socket(name):
 
 def sibling_connection(local, name):
     return {"id": f'{local["id"]}~{name}', "kind": "local", "label": f'{local["label"]} ({name})',
-            "target": "", "socket": named_socket(name), "tmux_name": name, "sibling_of": local["id"]}
+            "target": "", "socket": named_socket(name), "tmux_name": name, "sibling_of": local["id"],
+            "owner_label": local["label"]}
 
 
 def tmux(connection, args):
@@ -406,8 +410,9 @@ def parse_panes(output, connection):
             continue
         if pane["primary"] and pane["primary"] != pane["pane"]:
             continue
-        key = f'{connection["id"]}:{pane["pane"]}:{pane["pid"]}:{pane["window"]}'
-        pane.update(id=key, connection_id=connection["id"], connection_label=connection["label"],
+        owner = connection.get("sibling_of") or connection["id"]
+        key = f'{owner}:{pane["pane"]}:{pane["pid"]}:{pane["window"]}'
+        pane.update(id=key, connection_id=owner, connection_label=connection.get("owner_label", connection["label"]),
                     runtime=runtime or "exited", live=bool(runtime) and pane["dead"] != "1")
         pane["state"] = {"needs-input": "waiting", "error": "blocked", "busy": "running"}.get(
             pane["state"], pane["state"] or "unknown")
@@ -684,6 +689,9 @@ def list_agents(connection):
         foreground = foregrounds.get(agent["pid"])
         agent["foreground_pid"] = foreground or ""
         agent["id"] += ":" + agent["foreground_pid"]
+        if connection.get("tmux_name"):
+            agent["id"] += "~" + connection["tmux_name"]
+            agent["server"] = connection["tmux_name"]
         if not foreground:
             agent.update(live=False, state="unknown", summary="Foreground process unavailable; refresh before controlling")
         shell = waiting_on(table, agent["pid"], agent["runtime"], now) if agent["live"] else None

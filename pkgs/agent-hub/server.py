@@ -268,9 +268,8 @@ class Hub:
 
     def add_siblings(self, names=bridge.EXTRA_SERVERS):
         """Scan each extra local tmux server (bridge.EXTRA_SERVERS) as a connection of its own,
-        kept in memory only. Workers report exactly one connection, so they skip this."""
-        if self.mesh and self.mesh.is_worker:
-            return
+        kept in memory only. Its agents count as the local connection's (see bridge.EXTRA_SERVERS)
+        and the snapshot never lists it as a host, so a worker still reports one connection."""
         with self.lock:
             locals_ = [dict(e["config"]) for e in self.connections.values()
                        if e["config"].get("kind") == "local" and not e["config"].get("sibling_of")]
@@ -547,7 +546,8 @@ class Hub:
             config = entry["config"]
             if entry["status"] == "online" and time.time() - entry["last_seen"] > max(15, self.poll_interval * 5):
                 entry.update(status="offline", error="Agent observations are stale; waiting for a fresh scan")
-            connections.append({**config, "status": entry["status"], "error": entry["error"],
+            if not config.get("sibling_of"):  # (its agents are listed under the local connection)
+                connections.append({**config, "status": entry["status"], "error": entry["error"],
                                 "last_seen": entry["last_seen"], "agent_count": len(entry["agents"]),
                                 "usage": self.usage.snapshot() if config["kind"] == "local" and hasattr(self, "usage") else config.get("usage"),
                                 "claude_usage": self.claude_usage.snapshot() if config["kind"] == "local" and hasattr(self, "claude_usage") else config.get("claude_usage")})
