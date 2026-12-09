@@ -99,6 +99,7 @@ return {
 
         filetypes = {
           yaml = false, -- allow specific filetype
+          markdown = true, -- copilot.lua turns markdown off by default; notes and emails get AI completion too
           -- typescript = true, -- allow specific filetype
           -- ["*"] = false, -- disable for all other filetypes and ignore default `filetypes`
         },

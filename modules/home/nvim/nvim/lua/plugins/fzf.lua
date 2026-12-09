@@ -93,6 +93,9 @@ return {
         },
         oldfiles = {
           previewer = false,
+          -- Files opened since Neovim started too, not only those from earlier
+          -- sessions (v:oldfiles is only updated on exit).
+          include_current_session = true,
         },
         blines = {
           file_icons = false,

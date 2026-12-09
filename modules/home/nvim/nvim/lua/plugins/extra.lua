@@ -8,7 +8,7 @@ return {
     ---@module "auto-session"
     ---@type AutoSession.Config
     opts = {
-      suppressed_dirs = { '~/', '~/Downloads', '/' },
+      suppressed_dirs = { '~/', '~/dl', '/' },
       -- log_level = 'debug',
     },
     config = function(_, opts)

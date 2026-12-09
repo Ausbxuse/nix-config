@@ -141,6 +141,7 @@
     pkgs.vimPlugins.undotree
     pkgs.vimPlugins.vimtex
     pkgs.vimPlugins.yazi-nvim
+    pkgs.vimPlugins.zen-mode-nvim
     pkgs.vimPlugins.zk-nvim
   ];
 

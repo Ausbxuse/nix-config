@@ -23,6 +23,14 @@
 --   end,
 -- })
 
+-- Valerie's screenshot sessions (VALERIE_SHOT=1) start no language servers unless a shot shows
+-- diagnostics (VALERIE_SHOT_LSP=1): every session's nvim indexed the project again (marksman and
+-- harper-ls at a quarter of a core between them, on battery, for a picture).
+local enable = vim.lsp.enable
+if vim.env.VALERIE_SHOT == '1' and vim.env.VALERIE_SHOT_LSP ~= '1' then
+  enable = function() end
+end
+
 vim.api.nvim_create_user_command('LspInfo', function()
   vim.cmd 'silent checkhealth vim.lsp'
 end, {
@@ -201,7 +209,7 @@ vim.lsp.config.lua_ls = {
     },
   },
 }
-vim.lsp.enable 'lua_ls'
+enable 'lua_ls'
 -- }}}
 
 -- C/C++ {{{
@@ -232,7 +240,7 @@ vim.lsp.config.clangd = {
     vim.uv.cwd(),
   },
 }
-vim.lsp.enable 'clangd'
+enable 'clangd'
 -- }}}
 
 -- Bash {{{
@@ -246,7 +254,7 @@ vim.lsp.config.bashls = {
     },
   },
 }
-vim.lsp.enable 'bashls'
+enable 'bashls'
 -- }}}
 
 -- Web-dev {{{
@@ -335,7 +343,7 @@ vim.lsp.config.tailwindcssls = {
 
 -- }}}
 
-vim.lsp.enable { 'cssls', 'html', 'tailwindcssls' }
+enable { 'cssls', 'html', 'tailwindcssls' }
 
 -- }}}
 
@@ -367,7 +375,7 @@ vim.lsp.config.basedpyright = {
   },
 }
 
-vim.lsp.enable 'basedpyright'
+enable 'basedpyright'
 
 -- Markup and config files {{{
 vim.lsp.config.jsonls = {
@@ -402,7 +410,7 @@ vim.lsp.config.marksman = {
   root_markers = { '.marksman.toml', '.git', vim.uv.cwd() },
 }
 
-vim.lsp.enable { 'jsonls', 'yamlls', 'taplo', 'marksman' }
+enable { 'jsonls', 'yamlls', 'taplo', 'marksman' }
 -- }}}
 
 vim.lsp.config.typos = {
@@ -419,20 +427,20 @@ vim.lsp.config.typos = {
     },
   },
 }
-vim.lsp.enable 'typos'
+enable 'typos'
 
 vim.lsp.config.harper = {
   cmd = { 'harper-ls', '-s' },
   filetypes = { 'markdown', 'text', 'rst' },
 }
-vim.lsp.enable 'harper'
+enable 'harper'
 
 vim.lsp.config.nil_lsp = {
   cmd = { 'nil', '--stdio' },
   filetypes = { 'nix' },
 }
-vim.lsp.enable 'nil_lsp'
-vim.lsp.enable 'copilot'
+enable 'nil_lsp'
+enable 'copilot'
 return {
   {
     'folke/lazydev.nvim',

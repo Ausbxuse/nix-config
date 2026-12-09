@@ -287,6 +287,27 @@ return {
     'ausbxuse/snappy.nvim',
     priority = 2000, -- Make sure to load this before all the other start plugins.
     config = function()
+      require('snappy').setup {
+        -- The day palette keeps some of the night's pale accents, which all but
+        -- vanish on white (contrast on #ffffff in brackets): the bracket match
+        -- (1.3), operators and punctuation (1.9), regexps (1.4) and the +/-/~
+        -- text of diffs (1.2, their background tints used as text).
+        on_highlights = function(hl, c)
+          if not require('snappy.config').is_day() then
+            return
+          end
+          -- A marker over the bracket, as Xcode does; the text stays dark (10:1).
+          hl.MatchParen = { bg = '#EED36E', bold = true }
+          for _, group in ipairs { 'Operator', '@punctuation.delimiter', '@punctuation.special', '@markup.list' } do
+            hl[group] = { fg = '#08799E' } -- 5.0
+          end
+          hl['@string.regexp'] = { fg = '#127A66' } -- 5.3
+          hl.diffAdded = { fg = '#24784A' } -- 5.4
+          hl.diffRemoved = { fg = c.red1 } -- 5.1
+          hl.diffChanged = { fg = '#9A6200' } -- 5.1
+          hl.TabLine = { bg = hl.TabLine.bg, fg = c.dark5 } -- 6.1
+        end,
+      }
       local ok = pcall(vim.cmd.colorscheme, 'snappy')
       if not ok then
         vim.notify('snappy colorscheme is unavailable; skipping theme', vim.log.levels.WARN)
@@ -294,6 +315,34 @@ return {
     end,
   },
   { 'eandrju/cellular-automaton.nvim' },
+  {
+    'folke/zen-mode.nvim',
+    cmd = 'ZenMode',
+    keys = {
+      { '<leader>z', '<cmd>ZenMode<cr>', desc = 'Toggle zen mode' },
+    },
+    opts = {
+      window = {
+        width = 100,
+        options = {
+          number = false,
+          relativenumber = false,
+          signcolumn = 'no',
+          cursorline = false,
+          foldcolumn = '0',
+          list = false,
+        },
+      },
+      plugins = {
+        gitsigns = { enabled = true }, -- hide the change signs
+        -- tmux's status bar stays: agents' attention shows there.
+        tmux = { enabled = false },
+      },
+    },
+    config = function(_, opts)
+      require('zen-mode').setup(opts)
+    end,
+  },
   -- {
   --   'm4xshen/hardtime.nvim',
   --   lazy = false,

@@ -115,6 +115,10 @@
       "rev": "1a130a6bb2f9d7b6f5d172a37b3c1b0ecbc9c1fa",
       "src": "https://github.com/mikavilpas/yazi.nvim"
     },
+    "zen-mode.nvim": {
+      "rev": "8564ce6d29ec7554eb9df578efa882d33b3c23a7",
+      "src": "https://github.com/folke/zen-mode.nvim"
+    },
     "zk-nvim": {
       "rev": "dea1ee6cd6d07568c92ea8353063d4d85c58a964",
       "src": "https://github.com/zk-org/zk-nvim"
