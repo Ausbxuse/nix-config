@@ -214,6 +214,7 @@ class Hub:
         else:
             for row in rows:
                 self.save_connection(json.loads(row[0]))
+        self.add_siblings()
         if self.mesh:
             self.mesh.start()
         self.watcher = Watcher(self, node_config)
@@ -265,6 +266,26 @@ class Hub:
                 self.workers[conn["id"]] = thread
                 thread.start()
 
+    def add_siblings(self, names=bridge.EXTRA_SERVERS):
+        """Scan each extra local tmux server (bridge.EXTRA_SERVERS) as a connection of its own,
+        kept in memory only. Workers report exactly one connection, so they skip this."""
+        if self.mesh and self.mesh.is_worker:
+            return
+        with self.lock:
+            locals_ = [dict(e["config"]) for e in self.connections.values()
+                       if e["config"].get("kind") == "local" and not e["config"].get("sibling_of")]
+        for local in locals_[:1]:
+            for name in names:
+                conn = bridge.sibling_connection(local, name)
+                with self.lock:
+                    if conn["id"] in self.connections:
+                        continue
+                    self.connections[conn["id"]] = {"config": conn, "status": "online", "error": "",
+                                                    "agents": [], "last_seen": time.time()}
+                    thread = threading.Thread(target=self.poll_connection, args=(conn["id"],), daemon=True)
+                    self.workers[conn["id"]] = thread
+                    thread.start()
+
     def poll_connection(self, connection_id):
         while not self.stop.is_set():
             try:
@@ -286,12 +307,25 @@ class Hub:
                 entry = self.connections.get(connection_id)
                 if entry is None:
                     return
+                if entry["config"].get("tmux_name"):
+                    # A named server's socket comes and goes with it: no socket, no agents, no error.
+                    entry["config"]["socket"] = bridge.named_socket(entry["config"]["tmux_name"])
+                    if not entry["config"]["socket"]:
+                        entry.update(status="online", agents=[], error="", last_seen=time.time())
+                absent = bool(entry["config"].get("tmux_name")) and not entry["config"]["socket"]
                 config = dict(entry["config"])
                 old = {a["id"]: a for a in entry["agents"]}
                 previous_status = entry["status"]
                 wake = self.scan_wake.setdefault(connection_id, threading.Event())
                 wake.clear()
                 started = time.monotonic()
+            if absent:  # (never fall through to a bare `tmux`: that is the default server)
+                with self.scan_changed:
+                    self.scanned[connection_id] = started
+                    self.scan_changed.notify_all()
+                signatures = None
+                wake.wait(self.poll_interval)
+                continue
             full, dirty = True, set()
             if self.signature_scan:
                 # One list-panes: a pane is read again only if its signature moved, or its window

@@ -203,6 +203,28 @@ def validate_connection(value):
             "label": label, "target": target, "socket": socket}
 
 
+# Extra local tmux servers scanned beside the default one (`tmux -L <name>`): valerie runs its
+# workspace terminals on its own server. Their agents live on a sibling connection whose id is
+# "<local id>~<name>", so ids read "razy~valerie:%10:…" and never collide with the default
+# server's (pane ids repeat across servers); the default server's ids are unchanged.
+EXTRA_SERVERS = tuple(filter(None, os.environ.get("AGENT_HUB_EXTRA_TMUX", "valerie").split(",")))
+
+
+def named_socket(name):
+    """The socket `tmux -L name` would use, if that server's socket exists (else "")."""
+    uid = os.getuid()
+    for base in dict.fromkeys(filter(None, (os.environ.get("TMUX_TMPDIR"), f"/run/user/{uid}", "/tmp"))):
+        path = os.path.join(base, f"tmux-{uid}", name)
+        if os.path.exists(path):
+            return path
+    return ""
+
+
+def sibling_connection(local, name):
+    return {"id": f'{local["id"]}~{name}', "kind": "local", "label": f'{local["label"]} ({name})',
+            "target": "", "socket": named_socket(name), "tmux_name": name, "sibling_of": local["id"]}
+
+
 def tmux(connection, args):
     return ["tmux", *(["-S", connection["socket"]] if connection.get("socket") else []), *args]
 
