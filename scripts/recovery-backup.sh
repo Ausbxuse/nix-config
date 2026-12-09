@@ -79,8 +79,8 @@ if [[ -d "$HOME_DIR/src/private/nix-secrets/.git" ]]; then
 fi
 
 # Vault
-if [[ -d "$HOME_DIR/vault" ]]; then
-  cp -a "$HOME_DIR/vault" "$BUNDLE_DIR/vault"
+if [[ -d "$HOME_DIR/doc/vault" ]]; then
+  cp -a "$HOME_DIR/doc/vault" "$BUNDLE_DIR/vault"
 fi
 
 # Manifest
@@ -117,9 +117,9 @@ info "restic backup complete"
 
 info "syncing media"
 mkdir -p "$RECOVERY_MOUNT/media"
-for dir in Pictures Videos Music Audio; do
-  if [[ -d "$HOME_DIR/Media/$dir" ]]; then
-    rsync -a --delete "$HOME_DIR/Media/$dir/" "$RECOVERY_MOUNT/media/$dir/"
+for dir in pictures videos music audio; do
+  if [[ -d "$HOME_DIR/media/$dir" ]]; then
+    rsync -a --delete "$HOME_DIR/media/$dir/" "$RECOVERY_MOUNT/media/$dir/"
   fi
 done
 info "media sync complete"
