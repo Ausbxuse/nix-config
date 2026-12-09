@@ -66,6 +66,15 @@
   '';
   # Agent Hub states as top-bar dots (pkgs/agent-hub/gnome).
   agentDots = pkgs.callPackage ../../../pkgs/agent-hub/gnome {};
+  # Astra Monitor lists GPUs with `lspci -nnk` when it starts; lspci reads every device's config
+  # space, which wakes a runtime-suspended NVIDIA dGPU (razy's 5090, ~14 W while up). No GPU panel
+  # is shown, so it gets no list.
+  astraMonitorNoLspci = pkgs.gnomeExtensions.astra-monitor.overrideAttrs (old: {
+    postInstall = (old.postInstall or "") + ''
+      substituteInPlace $out/share/gnome-shell/extensions/monitor@astraext.github.io/src/utils/utils.js \
+        --replace-fail 'await Utils.runAsyncCommand(`''${path}lspci -nnk`)' "'''"
+    '';
+  });
   # nixpkgs carries Color Picker's GNOME 50 release, which Ubuntu's GNOME 46
   # rejects as out of date. Release 44 is the last one for 46.
   colorPickerGnome46 = pkgs.gnomeExtensions.color-picker.overrideAttrs {
@@ -78,7 +87,7 @@
   };
   genericLinuxUserExtensions = with pkgs.gnomeExtensions; [
     agentDots
-    astra-monitor
+    astraMonitorNoLspci
     blur-my-shell
     bluetooth-battery-meter
     caffeine
@@ -220,7 +229,8 @@ in {
   '';
 
   # blur-my-shell pipelines. The defaults stay because the dash uses them; the
-  # extra light pipeline frosts the top bar pale in light mode (the default
+  # extra light pipeline frosts the top bar a soft light grey in light mode,
+  # centred at 0.86 (at 1.0 it was near white and glared; the default
   # darkens the wallpaper to 0.6, which turned the light bar grey under its
   # dark text). The theme watcher (tmux/theme-watch.sh) switches the panel
   # between pipeline_default and pipeline_panel_light.
@@ -232,7 +242,7 @@ in {
       + "<{'type': <'corner'>, 'id': <'effect_000000000002'>, 'params': <{'radius': <24>}>}>]>}, "
       + "'pipeline_panel_light': {'name': <'Panel light'>, 'effects': <["
       + "<{'type': <'native_static_gaussian_blur'>, 'id': <'effect_panel_light_blur'>, 'params': <{'unscaled_radius': <30>, 'brightness': <1.0>}>}>, "
-      + "<{'type': <'luminosity'>, 'id': <'effect_panel_light_tone'>, 'params': <{'contrast': <0.3>, 'contrast_center': <1.0>, 'saturation_multiplicator': <0.6>}>}>]>}"
+      + "<{'type': <'luminosity'>, 'id': <'effect_panel_light_tone'>, 'params': <{'contrast': <0.3>, 'contrast_center': <0.86>, 'saturation_multiplicator': <0.6>}>}>]>}"
       + "}";
   in ''
     # At boot (before login) there is no session bus; start a private one
@@ -400,7 +410,7 @@ in {
     # gnome-extension-manager
     gnome-tweaks
     agentDots
-    gnomeExtensions.astra-monitor
+    astraMonitorNoLspci
     # gnomeExtensions.colortint
     gnomeExtensions.media-controls
     # gnomeExtensions.gnome-bedtime

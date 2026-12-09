@@ -283,6 +283,10 @@ in {
         gtk-titlebar = false;
         gtk-custom-css = "${config.xdg.configHome}/ghostty/window.css";
         link-url = true;
+
+        # tmux's prefix is C-f, and `,` renames the window; with Ctrl still
+        # held, Ghostty's default ctrl+, (open_config) swallowed the comma.
+        keybind = ["ctrl+comma=unbind"];
       };
     };
   };

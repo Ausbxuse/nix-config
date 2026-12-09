@@ -109,15 +109,28 @@
     };
 
     configFile."user-dirs.dirs".force = true;
-    userDirs = {
+    # Short, lowercase folders (doc, dl, media/…). Desktop,
+    # Templates and Public point at $HOME, which is how the XDG spec turns
+    # a folder off, so nothing recreates ~/Desktop, ~/Templates or ~/Public.
+    userDirs = let
+      home = config.home.homeDirectory;
+    in {
       enable = true;
-      createDirectories = false;
+      createDirectories = true;
       setSessionVariables = true;
-      pictures = "${config.home.homeDirectory}/Media/Pictures";
-      videos = "${config.home.homeDirectory}/Media/Videos";
-      music = "${config.home.homeDirectory}/Media/Music";
-      publicShare = "${config.home.homeDirectory}/Public";
+      desktop = home;
+      documents = "${home}/doc";
+      download = "${home}/dl";
+      music = "${home}/media/music";
+      pictures = "${home}/media/pictures";
+      videos = "${home}/media/videos";
+      projects = "${home}/src";
+      templates = home;
+      publicShare = home;
       extraConfig = {
+        # GNOME Shell hardcodes <Pictures>/Screenshots (and <Videos>/Screencasts)
+        # with no setting, so the folder keeps GNOME's name: the one exception
+        # to the lowercase rule, owned by the app like Calibre's library layout.
         SCREENSHOTS = "${config.xdg.userDirs.pictures}/Screenshots";
       };
     };

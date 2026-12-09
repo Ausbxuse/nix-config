@@ -9,7 +9,7 @@
 with lib.hm.gvariant; {
   dconf.settings = {
     "org/freedesktop/tracker/miner/files" = {
-      index-recursive-directories = ["&DESKTOP" "&DOCUMENTS" "&MUSIC" "&PICTURES" "&VIDEOS" "/home/${username}/Media/Music"];
+      index-recursive-directories = ["&DOCUMENTS" "&MUSIC" "&PICTURES" "&VIDEOS"];
     };
 
     "org/gnome/Totem" = {
@@ -233,13 +233,13 @@ with lib.hm.gvariant; {
       show-image-thumbnails = "always";
     };
 
+    # Night Light on/off and its warmth are left to GNOME Settings: declared here, every
+    # switch turned it off and reset the warmth to 3216 K.
     "org/gnome/settings-daemon/plugins/color" = {
-      night-light-enabled = false;
       night-light-last-coordinates = mkTuple [30.582886232884718 114.2681];
       night-light-schedule-automatic = false;
       night-light-schedule-from = 16.0;
       night-light-schedule-to = 4.0;
-      night-light-temperature = mkUint32 3216;
     };
 
     "org/gnome/settings-daemon/plugins/media-keys" = {
@@ -375,17 +375,18 @@ with lib.hm.gvariant; {
       sigma = 30;
     };
 
-    # No per-app blur: it stopped GNOME sending frame callbacks to Ghostty
-    # after workspace switches (window froze). Ghostty bakes its own frosted
-    # background instead (ghostty/frost-background.py).
+    # Per-app blur for valerie only (its compositor-blur glass mode). Not for
+    # Ghostty: there it stopped GNOME sending frame callbacks after workspace
+    # switches (window froze); Ghostty bakes its own frosted background instead
+    # (ghostty/frost-background.py). Watch valerie for the same freeze.
     "org/gnome/shell/extensions/blur-my-shell/applications" = {
-      blur = false;
+      blur = true;
       blur-on-overview = false;
       enable-all = false;
       opacity = 255;
       dynamic-opacity = false;
       static-blur = true;
-      whitelist = ["com.mitchellh.ghostty"];
+      whitelist = ["valerie"];
     };
 
     "org/gnome/shell/extensions/blur-my-shell/coverflow-alt-tab" = {
@@ -461,7 +462,7 @@ with lib.hm.gvariant; {
       split-border-toggle = false;
       tiling-mode-enabled = true;
       window-gap-hidden-on-single = true;
-      window-gap-size = mkUint32 8;
+      window-gap-size = mkUint32 0;
       window-gap-size-increment = mkUint32 1;
       workspace-skip-tile = "";
     };
@@ -542,6 +543,9 @@ with lib.hm.gvariant; {
       brightness-sync = false;
       enable-always = true;
       minimum = 2400;
+      # The cool end at the screen's own white (6500 K), not the default 5000 K, which is
+      # already visibly warm, so the slider can turn the tint all the way off.
+      maximum = 6500;
       show-always = true;
       show-status-icon = false;
       swap-axis = true;
@@ -583,6 +587,13 @@ with lib.hm.gvariant; {
       icon-style = 1;
       menu-centered = false;
       update-time = 2;
+    };
+
+    # IBus's emoji picker defaults to <Super>period and <Super>semicolon, and IBus
+    # sees keys before the shell in any app with a focused text field (valerie's
+    # IME), so <Super>semicolon never reached screen-brightness-down there
+    "desktop/ibus/panel/emoji" = {
+      hotkey = ["<Super>period"];
     };
 
     "org/gnome/shell/keybindings" = {

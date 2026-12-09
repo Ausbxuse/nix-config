@@ -1,9 +1,9 @@
 hash -d cac=$HOME/.cache
 hash -d cf=$HOME/.config
-hash -d D=$HOME/Downloads
-hash -d d=$HOME/Documents
+hash -d D=$HOME/dl
+hash -d d=$HOME/doc
 hash -d dt=$HOME/.local/share
-hash -d m=$HOME/Media
+hash -d m=$HOME/media
 hash -d sc=$HOME/.local/bin
 
 # source "$HOME/.config/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh"
@@ -91,19 +91,43 @@ if [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]] && command -v tmux >/dev/null 2>&1; t
   __tmux_import_desktop_environment
   add-zsh-hook preexec __tmux_import_desktop_environment
 
+  # Each command's output, place and exit status for last-command.sh. These run
+  # around every command, so: one tmux call before it and one after (the pane's
+  # place and scroll position together), zsh builtins for files and sizes, and
+  # tmux told about the log only when the pane has moved.
+  zmodload -F zsh/stat b:zstat 2>/dev/null
+  zmodload -F zsh/files b:zf_rm b:zf_mkdir 2>/dev/null
+
   __tmux_cmdlog_base="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-command-log"
   __tmux_cmdlog_dir=""
   __tmux_cmdlog_file=""
+  __tmux_cmdlog_pos=""
+
+  # Sets __tmux_cmdlog_pos (history + cursor line) and returns the pane's
+  # session:window:pane in $REPLY.
+  __tmux_cmdlog_query() {
+    local reply history cursor_y
+    reply="$(tmux display -p -t "$TMUX_PANE" $'#{session_name}:#{window_index}:#{pane_index}\037#{history_size}\037#{cursor_y}' 2>/dev/null)"
+    REPLY="${reply%%$'\037'*}"
+    history="${${reply#*$'\037'}%%$'\037'*}"
+    cursor_y="${reply##*$'\037'}"
+    __tmux_cmdlog_pos=""
+    [[ "$history" == <-> && "$cursor_y" == <-> ]] && __tmux_cmdlog_pos=$((history + cursor_y))
+    [[ -n "$REPLY" && "$REPLY" != "$reply" ]] || REPLY=""
+  }
 
   __tmux_cmdlog_safe_key() {
-    local raw
+    local LC_ALL=C raw="${1:-pane:${TMUX_PANE#%}}"
+    REPLY="${raw//[^[:alnum:]_.:-]/_}"
+  }
 
-    raw="$(tmux display -p -t "$TMUX_PANE" '#{session_name}:#{window_index}:#{pane_index}' 2>/dev/null || true)"
-    if [[ -z "$raw" ]]; then
-      raw="pane:${TMUX_PANE#%}"
+  __tmux_cmdlog_size() {
+    local -a size
+    if (( $+builtins[zstat] )); then
+      zstat -A size +size -- "$1" 2>/dev/null && REPLY="${size[1]}" && return
     fi
-
-    printf '%s' "$raw" | tr -c '[:alnum:]_.:-' '_'
+    REPLY="$(wc -c < "$1")"
+    REPLY="${REPLY// /}"
   }
 
   __tmux_cmdlog_migrate_legacy_log() {
@@ -119,44 +143,35 @@ if [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]] && command -v tmux >/dev/null 2>&1; t
     done
   }
 
+  # Points the log at the pane's current place ($1, from __tmux_cmdlog_query).
   __tmux_cmdlog_refresh() {
     local key dir file
 
-    key="$(__tmux_cmdlog_safe_key)"
+    __tmux_cmdlog_safe_key "$1"
+    key="$REPLY"
     dir="$__tmux_cmdlog_base/by-position/$key"
     file="$dir/output.log"
 
-    mkdir -p "$dir"
+    [[ -d "$dir" ]] || mkdir -p "$dir"
     : >> "$file"
-
-    tmux set-option -p -q -t "$TMUX_PANE" @command-log-dir "$dir" 2>/dev/null || true
-    tmux set-option -p -q -t "$TMUX_PANE" @command-log-key "$key" 2>/dev/null || true
 
     if [[ "$file" != "$__tmux_cmdlog_file" ]]; then
       __tmux_cmdlog_dir="$dir"
       __tmux_cmdlog_file="$file"
       __tmux_cmdlog_migrate_legacy_log
-      tmux pipe-pane -t "$TMUX_PANE" 2>/dev/null || true
-      tmux pipe-pane -t "$TMUX_PANE" "cat >> ${(q)__tmux_cmdlog_file}" 2>/dev/null || true
+      tmux set-option -p -q -t "$TMUX_PANE" @command-log-dir "$dir" \; \
+        set-option -p -q -t "$TMUX_PANE" @command-log-key "$key" \; \
+        pipe-pane -t "$TMUX_PANE" \; \
+        pipe-pane -t "$TMUX_PANE" "cat >> ${(q)__tmux_cmdlog_file}" 2>/dev/null || true
     fi
-  }
-
-  __tmux_cmdlog_screen_position() {
-    local pos history cursor_y
-
-    pos="$(tmux display -p -t "$TMUX_PANE" '#{history_size} #{cursor_y}' 2>/dev/null || true)"
-    [[ "$pos" == <->" "<-> ]] || return 1
-
-    history="${pos%% *}"
-    cursor_y="${pos##* }"
-    print -r -- "$((history + cursor_y))"
   }
 
   __tmux_cmdlog_preexec() {
     local cmd="$1"
-    local start screen_start
+    local start
 
-    __tmux_cmdlog_refresh
+    __tmux_cmdlog_query
+    __tmux_cmdlog_refresh "$REPLY"
 
     case "$cmd" in
       last-command.sh* | */last-command.sh*)
@@ -164,39 +179,43 @@ if [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]] && command -v tmux >/dev/null 2>&1; t
         ;;
     esac
 
-    if [[ "$(wc -c < "$__tmux_cmdlog_file" | tr -d ' ')" -gt 20000000 ]]; then
+    __tmux_cmdlog_size "$__tmux_cmdlog_file"
+    if (( REPLY > 20000000 )); then
       : > "$__tmux_cmdlog_file"
+      REPLY=0
     fi
-
-    start="$(wc -c < "$__tmux_cmdlog_file" | tr -d ' ')"
-    screen_start="$(__tmux_cmdlog_screen_position || true)"
+    start="$REPLY"
     print -r -- "$cmd" > "$__tmux_cmdlog_dir/cmd"
     print -r -- "$PWD" > "$__tmux_cmdlog_dir/cwd"
     print -r -- "$start" > "$__tmux_cmdlog_dir/start"
-    if [[ -n "$screen_start" ]]; then
-      print -r -- "$screen_start" > "$__tmux_cmdlog_dir/screen-start"
+    if [[ -n "$__tmux_cmdlog_pos" ]]; then
+      print -r -- "$__tmux_cmdlog_pos" > "$__tmux_cmdlog_dir/screen-start"
     else
-      rm -f "$__tmux_cmdlog_dir/screen-start"
+      zf_rm -f "$__tmux_cmdlog_dir/screen-start" 2>/dev/null || rm -f "$__tmux_cmdlog_dir/screen-start"
     fi
-    rm -f "$__tmux_cmdlog_dir/end" "$__tmux_cmdlog_dir/screen-end" "$__tmux_cmdlog_dir/status"
+    zf_rm -f "$__tmux_cmdlog_dir/end" "$__tmux_cmdlog_dir/screen-end" "$__tmux_cmdlog_dir/status" 2>/dev/null ||
+      rm -f "$__tmux_cmdlog_dir/end" "$__tmux_cmdlog_dir/screen-end" "$__tmux_cmdlog_dir/status"
   }
 
   __tmux_cmdlog_precmd() {
     local exit_status="$?"
-    local end screen_end
 
-    [[ -n "$__tmux_cmdlog_file" ]] || __tmux_cmdlog_refresh
+    if [[ -z "$__tmux_cmdlog_file" ]]; then
+      __tmux_cmdlog_query
+      __tmux_cmdlog_refresh "$REPLY"
+    fi
     [[ -f "$__tmux_cmdlog_dir/start" ]] || return 0
-    end="$(wc -c < "$__tmux_cmdlog_file" | tr -d ' ')"
-    screen_end="$(__tmux_cmdlog_screen_position || true)"
-    print -r -- "$end" > "$__tmux_cmdlog_dir/end"
-    if [[ -n "$screen_end" ]]; then
-      print -r -- "$screen_end" > "$__tmux_cmdlog_dir/screen-end"
+    __tmux_cmdlog_size "$__tmux_cmdlog_file"
+    print -r -- "$REPLY" > "$__tmux_cmdlog_dir/end"
+    __tmux_cmdlog_query
+    if [[ -n "$__tmux_cmdlog_pos" ]]; then
+      print -r -- "$__tmux_cmdlog_pos" > "$__tmux_cmdlog_dir/screen-end"
     fi
     print -r -- "$exit_status" > "$__tmux_cmdlog_dir/status"
   }
 
-  __tmux_cmdlog_refresh
+  __tmux_cmdlog_query
+  __tmux_cmdlog_refresh "$REPLY"
   add-zsh-hook preexec __tmux_cmdlog_preexec
   add-zsh-hook precmd __tmux_cmdlog_precmd
 fi

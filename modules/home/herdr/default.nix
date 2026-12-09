@@ -50,8 +50,8 @@ in {
 
   home.activation.installHerdrAgentIntegrations =
     lib.hm.dag.entryAfter ["configureCodexNotify"] ''
-      if [[ -d "${config.home.homeDirectory}/.codex" ]]; then
-        run ${herdr}/bin/herdr integration install codex
+      if [[ -d "${config.home.sessionVariables.CODEX_HOME}" ]]; then
+        run env CODEX_HOME="${config.home.sessionVariables.CODEX_HOME}" ${herdr}/bin/herdr integration install codex
       fi
 
       if [[ -d "${config.home.homeDirectory}/.claude" ]]; then

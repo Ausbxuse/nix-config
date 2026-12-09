@@ -5,7 +5,18 @@
   const,
   username,
   ...
-}: {
+}: let
+  homeDirVars = {
+    GRADLE_USER_HOME = "${config.xdg.dataHome}/gradle";
+    CUDA_CACHE_PATH = "${config.xdg.cacheHome}/nv";
+    TRITON_HOME = "${config.xdg.cacheHome}/triton";
+    TEXMFVAR = "${config.xdg.cacheHome}/texlive/texmf-var";
+    PI_CODING_AGENT_DIR = "${config.xdg.configHome}/pi/agent";
+    NPM_CONFIG_CACHE = "${config.xdg.cacheHome}/npm";
+    PERF_BUILDID_DIR = "${config.xdg.cacheHome}/perf"; # perf record's build-id cache, else ~/.debug
+    PULSE_COOKIE = "${config.xdg.configHome}/pulse/cookie"; # libpulse clients, else ~/.pulse-cookie
+  };
+in {
   home = {
     inherit username;
     homeDirectory = "/home/${username}"; # avoids infinite recursion
@@ -24,8 +35,13 @@
     # ''; # FIXME: breaks installation bootstrap script
   };
 
-  home.sessionVariables = {
-    ANDROID_SDK_HOME = "${config.xdg.dataHome}/android-sdk";
+  # Tools that would otherwise make a folder in ~ (.gradle, .nv, .triton,
+  # .texlive2025, .pi). Also given to systemd user services and the desktop
+  # session (environment.d), so a background CUDA job or Android Studio
+  # doesn't recreate them. Plain paths only: environment.d runs no shell.
+  systemd.user.sessionVariables = homeDirVars;
+
+  home.sessionVariables = homeDirVars // {
     PULSE_COOKIE = "${config.xdg.stateHome}/pulse/cookie";
     XCURSOR_THEME = "capitaine-cursors-white";
     XCURSOR_SIZE = "24";
@@ -34,7 +50,7 @@
     NPM_PACKAGES = "${config.home.homeDirectory}/.local/share/npm";
     NODE_PATH = "$NPM_PACKAGES/lib/node_modules:$NODE_PATH";
     PATH = "${config.home.homeDirectory}/.nix-profile/bin:$PATH:$(du ${config.home.homeDirectory}/.local/bin/ | cut -f2 | paste -sd ':')";
-    ZK_NOTEBOOK_DIR = "${config.home.homeDirectory}/Documents/Notes";
+    ZK_NOTEBOOK_DIR = "${config.home.homeDirectory}/doc/notes";
     NOTMUCH_CONFIG = "${config.xdg.configHome}/notmuch-config";
     WGETRC = "${config.xdg.configHome}/wget/wgetrc";
     INPUTRC = "${config.xdg.configHome}/shell/inputrc";
@@ -46,7 +62,6 @@
     ANSIBLE_CONFIG = "${config.xdg.configHome}/ansible/ansible.cfg";
     SQLITE_HISTORY = "${config.xdg.dataHome}/sqlite_history";
     NPM_CONFIG_USERCONFIG = "${config.xdg.configHome}/npm/npmrc";
-    NPM_CONFIG_CACHE = "${config.xdg.cacheHome}/npm";
     PYLINTHOME = "${config.xdg.dataHome}/pylint";
     RUSTUP_HOME = "${config.xdg.dataHome}/rustup";
     CONDARC = "${config.xdg.configHome}/conda/condarc";

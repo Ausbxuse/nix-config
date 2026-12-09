@@ -6,6 +6,10 @@
   ...
 }: let
   system = pkgs.stdenv.hostPlatform.system;
+  # Out of ~ (it was ~/.codex). Mostly data: 5 GB of sessions, sqlite, the
+  # app-server daemon. Not ~/.config/codex, which would sit beside the desktop
+  # app's ~/.config/Codex.
+  codexHome = "${config.xdg.dataHome}/codex";
   # Stock prebuilt release; pkgs/codex-live-theme (live palette patch) is
   # parked because it forced a full Rust build on every version bump.
   codex = inputs.codex-cli-nix.packages.${system}.default;
@@ -136,15 +140,32 @@ in {
 
   home.packages = [codex];
 
+  home.sessionVariables.CODEX_HOME = codexHome;
+  systemd.user.sessionVariables.CODEX_HOME = codexHome;
+
+  # One-time move from ~/.codex, before Home Manager links agents/ into the new
+  # place. Skipped while Codex runs (it holds sessions and sqlite open).
+  home.activation.moveCodexHome = lib.hm.dag.entryBefore ["checkLinkTargets"] ''
+    old="${config.home.homeDirectory}/.codex"
+    if [[ -d "$old" && ! -L "$old" && ! -e "${codexHome}" ]]; then
+      if ${pkgs.procps}/bin/pgrep -u "$USER" '^\.?codex' >/dev/null; then
+        warnEcho "Codex is running; ~/.codex not moved to ${codexHome}"
+      else
+        run mkdir -p "$(dirname "${codexHome}")"
+        run mv "$old" "${codexHome}"
+      fi
+    fi
+  '';
+
   home.file = lib.mapAttrs' (name: agent:
-    lib.nameValuePair ".codex/agents/${name}" {
+    lib.nameValuePair "${lib.removePrefix "${config.home.homeDirectory}/" codexHome}/agents/${name}" {
       source = toml.generate "codex-agent-${name}" agent;
     })
   codexAgents;
 
   home.activation.configureCodexNotify = lib.hm.dag.entryAfter ["writeBoundary"] ''
     ${configureCodex} \
-      "${config.home.homeDirectory}/.codex/config.toml" \
+      "${codexHome}/config.toml" \
       "${config.home.homeDirectory}/.local/bin/tmux/codex-notify.sh" \
       "${codexModel}" \
       "${codexReasoningEffort}" \

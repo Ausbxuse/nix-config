@@ -35,3 +35,9 @@ Pages, mockups and A/B tests go out from the machine I'm on, over the tailnet
 (`http://100.64.0.x:<port>/…`, bound to that machine's tailnet address only),
 not through the Artifact tool or any claude.ai link. Use a free port, say the
 full URL, and stop the server by PID when it's no longer needed.
+
+## Two strikes
+
+When I say the same thing is still wrong a second time ("still not fixed",
+"still sounds stiff"), stop editing. Restate what you think I want, with
+numbers or the exact sentences, and wait for my yes before the next try.

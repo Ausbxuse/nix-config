@@ -1,10 +1,10 @@
 #
-# phone-media-sort — moves files from ~/Media/Phone into the organized
-# ~/Media/{Pictures,Videos,Audio} tree, sorted by MIME type.
+# phone-media-sort — moves files from ~/media/phone into the organized
+# ~/media/{pictures,videos,audio} tree, sorted by MIME type.
 #
-# ~/Media/Phone is a syncthing receive-only folder mirroring the phone's
+# ~/media/phone is a syncthing receive-only folder mirroring the phone's
 # DCIM. Moved files won't re-download (receive-only doesn't auto-revert
-# local changes). Empty Phone/ = everything sorted, safe to delete on phone.
+# local changes). Empty phone/ = everything sorted, safe to delete on phone.
 #
 {
   config,
@@ -13,10 +13,10 @@
   ...
 }: let
   home = config.home.homeDirectory;
-  phoneDir = "${home}/Media/Phone";
-  picturesDir = "${home}/Media/Pictures";
-  videosDir = "${home}/Media/Videos";
-  audioDir = "${home}/Media/Audio";
+  phoneDir = "${home}/media/phone";
+  picturesDir = "${home}/media/pictures";
+  videosDir = "${home}/media/videos";
+  audioDir = "${home}/media/audio";
 
   sortScript = pkgs.writeShellScript "phone-media-sort" ''
     set -euo pipefail

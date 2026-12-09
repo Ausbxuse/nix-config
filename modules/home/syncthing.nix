@@ -3,7 +3,7 @@
 #
 # Declarative layout:
 #
-#   ~/vault/                  user-facing; this is THE password vault + notes
+#   ~/doc/vault/              user-facing; this is THE password vault + notes
 #     vault.kdbx              KeePassXC database
 #     vault.kdbx.key          keyfile (second factor)
 #     notes/                  plain markdown
@@ -66,7 +66,10 @@
     peers;
 
   home = config.home.homeDirectory;
-  vaultDir = "${home}/vault";
+  # Passwords are documents, but the vault keeps its own share (10 versions kept)
+  # and the documents share ignores it, so the database and its key file never
+  # travel through the wider documents share.
+  vaultDir = "${home}/doc/vault";
 in
   {
     home.packages = with pkgs; [
@@ -75,13 +78,13 @@ in
 
     # Ensure the vault directory exists before syncthing starts.
     home.activation.createSyncDirs = lib.hm.dag.entryAfter ["writeBoundary"] ''
+      run mkdir -p ${lib.escapeShellArg "${home}/media"}
+      run mkdir -p ${lib.escapeShellArg "${home}/media/phone"}
+      run mkdir -p ${lib.escapeShellArg "${home}/media/pictures"}
+      run mkdir -p ${lib.escapeShellArg "${home}/media/videos"}
+      run mkdir -p ${lib.escapeShellArg "${home}/media/audio"}
+      run mkdir -p ${lib.escapeShellArg "${home}/doc"}
       run mkdir -p ${lib.escapeShellArg vaultDir}
-      run mkdir -p ${lib.escapeShellArg "${home}/Media"}
-      run mkdir -p ${lib.escapeShellArg "${home}/Media/Phone"}
-      run mkdir -p ${lib.escapeShellArg "${home}/Media/Pictures"}
-      run mkdir -p ${lib.escapeShellArg "${home}/Media/Videos"}
-      run mkdir -p ${lib.escapeShellArg "${home}/Media/Audio"}
-      run mkdir -p ${lib.escapeShellArg "${home}/Documents"}
     '';
 
     services.syncthing =
@@ -109,25 +112,29 @@ in
           folders.media = {
             id = "media";
             label = "Media";
-            path = "${home}/Media";
+            path = "${home}/media";
             devices = lib.attrNames peerDevices;
             # Exclude the phone ingest dir — it has its own folder.
-            ignorePatterns = ["/Phone"];
+            ignorePatterns = ["/phone"];
           };
           folders.documents = {
             id = "documents";
             label = "Documents";
-            path = "${home}/Documents";
+            path = "${home}/doc";
             devices = lib.attrNames peerDevices;
+            # The Valkrie vault and the password vault sync themselves; one sync per file. Build output and
+            # dependencies are regenerated per machine: a `next dev` rewriting .next
+            # had syncthing hashing for 20 s at a time.
+            ignorePatterns = ["/valkrie" "/vault" "(?d)node_modules" "(?d).next"];
           };
           # Phone DCIM ingest — receive-only. Phone is set to send-only.
-          # Files land here, get sorted into Media/{Pictures,Videos,...}
+          # Files land here, get sorted into media/{pictures,videos,...}
           # by the phone-media-sort service, then the phone can delete
           # its copies freely without affecting the sorted files.
           folders.phone-dcim = {
             id = "phone-dcim";
             label = "Phone DCIM";
-            path = "${home}/Media/Phone";
+            path = "${home}/media/phone";
             devices = lib.attrNames peerDevices;
             type = "receiveonly";
           };

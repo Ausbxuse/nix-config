@@ -41,6 +41,14 @@ in {
   # services.gnome.tracker.enable = true;
   services.gnome.sushi.enable = true;
 
+  # Unused background services (measured on razy, 2026-11-29): the file-content
+  # indexer (41 MB plus disk writes; files are found with fd/rg/fzf, and Nautilus
+  # search still works by scanning) and Evolution Data Server (84 MB over four
+  # processes; no GNOME Calendar, Contacts or online accounts in use). GNOME
+  # forces EDS on for the clock menu's event list, which is left empty without it.
+  services.gnome.localsearch.enable = false;
+  services.gnome.evolution-data-server.enable = lib.mkForce false;
+
   programs.dconf.profiles.gdm = lib.mkForce (pkgs.stdenv.mkDerivation {
     name = "dconf-gdm-profile";
     buildCommand = ''

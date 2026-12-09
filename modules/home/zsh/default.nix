@@ -71,6 +71,7 @@ in {
     settings = {
       auto_sync = false;
       update_check = false;
+      logs.dir = "${config.xdg.stateHome}/atuin/logs";
     };
   };
 
@@ -288,15 +289,15 @@ in {
       # tmux = "tmux -f ${config.xdg.configHome}/tmux/tmux.conf attach -t main || tmux -f ${config.xdg.configHome}/tmux/tmux.conf new-session -s main";
       cf = "cd $HOME/.config && ls -a";
       cac = "cd ${config.xdg.cacheHome} && ls -a";
-      D = "cd $HOME/Downloads && ls -a";
-      d = "cd $HOME/Documents && ls -a";
+      D = "cd $HOME/dl && ls -a";
+      d = "cd $HOME/doc && ls -a";
       dt = "cd $HOME/.local/share && ls -a";
       h = "cd $HOME && ls -a";
-      m = "cd $HOME/Media/Music && ls -a";
+      m = "cd $HOME/media/music && ls -a";
       mn = "cd /mnt && ls -a";
       sc = "cd $HOME/.local/bin && ls -a";
       src = "cd $HOME/src/public && ls -a";
-      vv = "cd $HOME/Media/Videos && ls -a";
+      vv = "cd $HOME/media/videos && ls -a";
     };
     history.size = 10000000;
     history.save = 10000000;
