@@ -319,6 +319,10 @@ in {
     source = ./client-origin.sh;
     executable = true;
   };
+  home.file.".local/bin/agent-continue" = {
+    executable = true;
+    text = "#!${pkgs.python3}/bin/python3\n" + builtins.readFile ./agent-continue.py;
+  };
   home.file.".local/bin/agent-resurrect" = {
     source = ./agent-resurrect.sh;
     executable = true;
@@ -944,7 +948,7 @@ in {
         set -g @resurrect-dir "$HOME/.local/share/tmux/resurrect"
         set -g @resurrect-hook-post-save-all '$HOME/.local/bin/tmux/resurrect-workbench-save.sh'
         set -g @resurrect-hook-pre-restore-pane-processes '$HOME/.local/bin/tmux/resurrect-workbench-restore.sh'
-        set -g @resurrect-hook-post-restore-all '$HOME/.local/bin/tmux/workbench.sh recover-restored'
+        set -g @resurrect-hook-post-restore-all '$HOME/.local/bin/tmux/workbench.sh recover-restored; (setsid systemd-cat -t agent-continue $HOME/.local/bin/agent-continue >/dev/null 2>&1 &)'
         set -g @resurrect-capture-pane-contents 'on'
         # The save hook rewrites agent panes to `codex resume <id>` /
         # `claude --resume <id>`; plain names replay that command verbatim.
