@@ -87,6 +87,10 @@ DEFAULT_SUPERVISOR_MODEL = "gpt-6.1-sol"
 # to show. A once-a-second scan of every agent cost a tenth of a core all day (6 December, razy
 # on battery).
 QUIET_SCAN = 5
+# Signature scans: a full scan at least this often (s); the tick backs off to this many
+# poll_intervals while nothing changes.
+FULL_SCAN = 30
+IDLE_TICK = 5
 VOICE_REPLY_STYLE = (
     "Paraphrase the supplied facts for a conversation, as if speaking directly to the user. "
     "Give the answer first, usually in one or two connected sentences. Use contractions and a natural rhythm. "
@@ -135,6 +139,8 @@ class Hub:
         self.workers = {}
         self.scan_changed = threading.Condition(self.lock)
         self.scan_wake = {}
+        # One list-panes a tick, capture only the panes that changed (main() turns it on).
+        self.signature_scan = False
         self.scanned = {}
         self.jobs = {}
         self.job_changed = threading.Condition(self.lock)
@@ -273,6 +279,7 @@ class Hub:
 
     def _poll_connection(self, connection_id):
         scan_digest = {}
+        signatures, full_at, idle, asked, tick_at = None, 0, 0, True, 0
         while not self.stop.is_set():
             with self.lock:
                 entry = self.connections.get(connection_id)
@@ -284,11 +291,40 @@ class Hub:
                 wake = self.scan_wake.setdefault(connection_id, threading.Event())
                 wake.clear()
                 started = time.monotonic()
+            full, dirty = True, set()
+            if self.signature_scan:
+                # One list-panes: a pane is read again only if its signature moved, or its window
+                # had output in the second the last tick read (window_activity is in whole seconds).
+                try:
+                    now = bridge.pane_signatures(config)
+                except bridge.BridgeError:
+                    now = None
+                if now is not None and signatures is not None and not asked and now.keys() == signatures.keys() \
+                        and started - full_at < FULL_SCAN:
+                    full = False
+                    dirty = {pane for pane, (sig, activity) in now.items()
+                             if sig != signatures[pane][0] or activity >= int(tick_at)}
+                tick_at, signatures = time.time(), now
+                idle = 0 if full or dirty or time.monotonic() - self.looked_at < 10 else idle + 1
+                if not full and not dirty:
+                    with self.scan_changed:
+                        self.scanned[connection_id] = started
+                        self.scan_changed.notify_all()
+                    asked = wake.wait(self.signature_tick(idle))
+                    continue
+                if full:
+                    full_at = started
             try:
                 agents = bridge.list_agents(config)
-                shots = bridge.captures(config, [(agent["pane"], lines) for agent in agents for lines in (60, 0)])
+                fresh = [agent for agent in agents if full or agent["pane"] in dirty or agent["id"] not in old]
+                fresh_ids = {agent["id"] for agent in fresh}
+                shots = iter(bridge.captures(config, [(agent["pane"], lines) for agent in fresh for lines in (60, 0)]) if fresh else [])
                 changes = []
-                for agent, preview, screen in zip(agents, shots[::2], shots[1::2]):
+                for agent in agents:
+                    if agent["id"] not in fresh_ids:
+                        agent.update({key: value for key, value in old[agent["id"]].items() if key not in agent})
+                        continue
+                    preview, screen = next(shots), next(shots)
                     if config['kind'] == 'local':
                         agent['project_key'] = self.project_identity.key(agent.get('cwd'), config['id'])
                     try:
@@ -367,7 +403,17 @@ class Hub:
             scan_digest[connection_id] = (rest, agents)
             if hasattr(self, 'watcher'):
                 self.watcher.wake.set()
-            wake.wait(self.scan_interval())
+            if self.signature_scan:
+                asked = wake.wait(self.signature_tick(idle))
+            else:
+                wake.wait(self.scan_interval())
+
+    def signature_tick(self, idle):
+        """poll_interval, doubling while nothing changed (1, 2, 4 .. IDLE_TICK of them); an API
+        request in the last 10 s keeps it fast."""
+        if time.monotonic() - self.looked_at < 10:
+            return self.poll_interval
+        return self.poll_interval * min(2 ** idle, IDLE_TICK)
 
     def scan_interval(self):
         """A scan a second while anyone looks: an agent's preview streamed (valerie's open
@@ -2298,6 +2344,7 @@ def main():
     if node_config:
         validate_tls_config(node_config)
     hub = Hub(args.state_dir, args.supervisor, codex_model=args.codex_model, supervisor_model=args.supervisor_model, node_config=node_config)
+    hub.signature_scan = os.environ.get('AGENT_HUB_SIGNATURE_SCAN', '1') != '0'
     addresses = [args.host]
     if node_config and node_config.get("tailnet_bind"):
         addresses.append(node_config["tailnet_bind"])

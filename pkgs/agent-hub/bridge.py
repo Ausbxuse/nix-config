@@ -397,6 +397,20 @@ def window_order(agent):
             number(agent.get('window')), number(agent.get('pane')), str(agent.get('id', '')))
 
 
+SIGNATURE = "#{pane_id} #{window_activity} #{history_size} #{cursor_x} #{cursor_y} #{pane_width}x#{pane_height} #{pane_dead} #{pane_current_command}"
+
+
+def pane_signatures(connection):
+    """{pane id: (signature, its window's last output, epoch s)} in one tmux call. tmux 3.x has
+    no per-pane activity: window_activity moves on any output (in-place redraws included)."""
+    found = {}
+    for line in run(connection, ["list-panes", "-a", "-F", SIGNATURE]).splitlines():
+        pane, _, rest = line.partition(" ")
+        activity = rest.split(" ", 1)[0]
+        found[pane] = (rest, int(activity) if activity.isdigit() else 0)
+    return found
+
+
 def capture(connection, pane, lines=100):
     return trimmed(run(connection, ["capture-pane", "-p", "-J", "-t", pane, "-S", str(-lines)]), lines)
 
