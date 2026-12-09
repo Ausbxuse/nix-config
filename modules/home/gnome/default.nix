@@ -75,24 +75,56 @@
         --replace-fail 'await Utils.runAsyncCommand(`''${path}lspci -nnk`)' "'''"
     '';
   });
-  # nixpkgs carries Color Picker's GNOME 50 release, which Ubuntu's GNOME 46
-  # rejects as out of date. Release 44 is the last one for 46.
-  colorPickerGnome46 = pkgs.gnomeExtensions.color-picker.overrideAttrs {
-    version = "44";
-    src = pkgs.fetchzip {
-      url = "https://extensions.gnome.org/extension-data/color-pickertuberry.v44.shell-extension.zip";
-      hash = "sha256-UVtgAfRxhXnj1kyTeoLUsEHMVqeLE1HQbMqwVRYuqes=";
-      stripRoot = false;
+  # Which side of your line of sight each Ghostty window is on, for tmux's
+  # reading-width layout (modules/home/tmux/reading-width.sh).
+  terminalSide = pkgs.runCommand "gnome-shell-extension-terminal-side" {} ''
+    mkdir -p $out/share/gnome-shell/extensions
+    cp -r ${./terminal-side} $out/share/gnome-shell/extensions/terminal-side@local
+  '';
+  # nixpkgs carries each extension's newest release, built for GNOME 49/50,
+  # which Ubuntu's GNOME 46 rejects as out of date. Pin the extensions.gnome.org
+  # release made for 46; nixpkgs' build still compiles the schemas.
+  gnome46Release = ext: slug: version: hash:
+    ext.overrideAttrs {
+      inherit version;
+      src = pkgs.fetchzip {
+        url = "https://extensions.gnome.org/extension-data/${slug}.v${version}.shell-extension.zip";
+        inherit hash;
+        stripRoot = false;
+      };
     };
-  };
+  colorPickerGnome46 =
+    gnome46Release pkgs.gnomeExtensions.color-picker "color-pickertuberry" "44"
+    "sha256-UVtgAfRxhXnj1kyTeoLUsEHMVqeLE1HQbMqwVRYuqes=";
+  # Per-monitor brightness sliders over DDC/CI. Needs i2c access, granted once
+  # with sudo by machines/gpu-004/ddc-access.sh.
+  ddcutilBrightnessGnome46 =
+    gnome46Release pkgs.gnomeExtensions.brightness-control-using-ddcutil
+    "display-brightness-ddcutilthemightydeity.github.com" "55"
+    "sha256-K0TrwaXFYtRhlP/3b+fTvK9ATBjkhnP2B8DwQBE66T4=";
+  # Forge, but a window it would size to fill a monitor (alone there, gaps
+  # hidden) is maximized instead, so GTK apps drop their rounded corners.
+  forgeMaximizeSole = pkgs.gnomeExtensions.forge.overrideAttrs (old: {
+    postInstall =
+      (old.postInstall or "")
+      + ''
+        f="$out/share/gnome-shell/extensions/forge@jmmaranan.com/lib/extension/window.js"
+        substituteInPlace "$f" --replace-fail \
+          $'  move(metaWindow, rect) {\n    if (!metaWindow) return;\n    if (metaWindow.grabbed) return;\n' \
+          "$(printf '  move(metaWindow, rect) {\n    if (!metaWindow) return;\n    if (metaWindow.grabbed) return;\n'; cat ${./forge/maximize-sole-window.js})
+        "
+      '';
+  });
   genericLinuxUserExtensions = with pkgs.gnomeExtensions; [
     agentDots
+    terminalSide
     astraMonitorNoLspci
     blur-my-shell
     bluetooth-battery-meter
     caffeine
     colorPickerGnome46
-    forge
+    ddcutilBrightnessGnome46
+    forgeMaximizeSole
     gsconnect
     media-controls
     night-light-slider-updated
@@ -403,6 +435,7 @@ in {
   home.packages = with pkgs;
     [
     wlClipboardGnomeShim
+    ddcutil # monitor brightness over DDC/CI
     capitaine-cursors
     # pinentry
     gnome-monitor-config
@@ -410,6 +443,7 @@ in {
     # gnome-extension-manager
     gnome-tweaks
     agentDots
+    terminalSide
     astraMonitorNoLspci
     # gnomeExtensions.colortint
     gnomeExtensions.media-controls
