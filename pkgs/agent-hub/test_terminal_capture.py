@@ -120,3 +120,19 @@ class TerminalCaptureTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TerminalRowsCacheTest(unittest.TestCase):
+    def test_same_screen_is_parsed_once(self):
+        from unittest import mock
+        import bridge
+        screen = 'hello\n● Working… (3s · esc to interrupt)\n' + str(id(self))
+        with mock.patch.object(bridge, '_parse_terminal_rows', wraps=bridge._parse_terminal_rows) as parse:
+            first = bridge.terminal_rows(screen)
+            for _ in range(5):
+                self.assertEqual(bridge.terminal_rows(screen), first)
+            bridge.terminal_content(screen)
+            self.assertEqual(parse.call_count, 1)
+            bridge.terminal_rows(screen + '\nmore')
+            self.assertEqual(parse.call_count, 2)
+        self.assertIsInstance(first, tuple)

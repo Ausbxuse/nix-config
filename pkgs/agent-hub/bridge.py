@@ -1,5 +1,6 @@
 """Small tmux adapter. All targets are qualified by a connection and pane PID."""
 
+import functools
 import hashlib
 import os
 import re
@@ -62,6 +63,18 @@ TOOL_PREFIX = re.compile(r'Ran |Failed \(exit |Exited \(status \d+\) |Explored\b
 
 
 def terminal_rows(text):
+    """terminal_rows of this text, parsed once: a scan tick reads one screen five times over
+    (classify, completion, observation, interrupted, background work), and an unchanged screen
+    again every tick: the parse was half the poll thread's CPU. Rows are an immutable tuple."""
+    return _terminal_rows(str(text))
+
+
+@functools.lru_cache(maxsize=256)
+def _terminal_rows(text):
+    return tuple(_parse_terminal_rows(text))
+
+
+def _parse_terminal_rows(text):
     """Separate terminal UI regions from content before matching or rendering.
 
     The reader uses the same row kinds; shared fixtures keep the two paths in

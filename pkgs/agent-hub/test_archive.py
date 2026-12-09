@@ -45,6 +45,18 @@ class ArchiveTests(unittest.TestCase):
     def result(self, query):
         return self.index.search(query)['items'][0]
 
+    def test_unchanged_sources_are_not_reindexed(self):
+        self.records += [self.message('Quantile reduced error', 1)]
+        self.write(); self.refresh()
+        with patch.object(self.index, 'index', wraps=self.index.index) as index:
+            self.index.refresh(); self.index.refresh()
+            self.assertEqual(index.call_count, 0)
+            with self.path.open('a') as f:
+                f.write(json.dumps(self.message('Appended later', 2)) + '\n')
+            self.index.refresh()
+            self.assertEqual(index.call_count, 1)
+        self.assertEqual(self.index.status()['messages'], 2)
+
     def test_indexes_visible_old_sessions_and_paths_without_reasoning(self):
         self.records += [self.message('Compare stdmean and quantile', 1, 'user'),
                          self.message('Private chain canary', 2, phase='analysis'),

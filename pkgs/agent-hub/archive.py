@@ -102,6 +102,7 @@ class Archive:
         self.research_projects = ProjectIdentity(ttl=300)
         self.paths = []
         self.seen = {}
+        self.keys = {}
         self.bindings = {}
         self.scanned = 0
         self.metrics = dict(bytes_read=0, records=0, resets=0)
@@ -213,6 +214,7 @@ class Archive:
                 except OSError:
                     continue
         self.paths = [(runtime, path) for _, runtime, path in sorted(found, reverse=True)]
+        self.keys = {path: str(path) for _, path in self.paths}
         self.scanned = time.monotonic()
         existing = {str(path) for _, path in self.paths}
         with self.db() as db:
@@ -231,6 +233,15 @@ class Archive:
         for runtime, path in self.paths:
             if self.stop.is_set():
                 break
+            # The common pass: nothing changed. One lstat against the last indexed stamp, without
+            # index()'s Path and str rebuilding (it was most of an idle pass, 560 files every 5 s).
+            key = self.keys.get(path) or self.keys.setdefault(path, str(path))
+            try:
+                info = os.lstat(key)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and self.seen.get(key) == (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size):
+                continue
             try:
                 before = self.metrics['bytes_read']
                 pending |= self.index(path, runtime)
