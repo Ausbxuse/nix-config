@@ -1,10 +1,13 @@
 # Run: python3 -I modules/home/tmux/tests/test_agent_continue.py
 import importlib.util
+import http.server
 import json
 import os
 import subprocess
 import sys
+import socket
 import tempfile
+import threading
 import time
 import unittest
 
@@ -95,6 +98,101 @@ def private_tmux(d):
     return tmux, stop
 
 
+class FakeHub:
+    """A local /api/state that reports `states` ({pane id: state}) for this host."""
+
+    def __init__(self):
+        self.states = {}
+        hub = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"agents": [{"connection_id": socket.gethostname(), "pane": p, "state": st}
+                                              for p, st in hub.states.items()]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def dead_url():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return "http://127.0.0.1:%d" % s.getsockname()[1]
+
+
+SPINNER_AGENT = FAKE_AGENT.replace("printf '────", "printf '✶ Pondering… (12s · ↓ 1.2k tokens)\\n\\n────")
+
+
+class Busy(unittest.TestCase):
+    """An interrupted transcript in one pane; only the busy rule decides."""
+
+    def run_one(self, agent_src, hub_url, hub=None, hub_state=None):
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            tmux, stop_tmux = private_tmux(d)
+            fake = os.path.join(d, "bin", "claude")
+            os.makedirs(os.path.dirname(fake))
+            with open(fake, "w") as f:
+                f.write(agent_src)
+            os.chmod(fake, 0o755)
+            proj = os.path.join(d, "claude", "projects", "p")
+            os.makedirs(proj)
+            write(proj, SID + ".jsonl", CASES["pending tool_use"][0])
+            env = dict(os.environ, AGENT_CONTINUE_TMUX=" ".join(tmux), CLAUDE_CONFIG_DIR=os.path.join(d, "claude"),
+                       CODEX_HOME=os.path.join(d, "codex"), AGENT_CONTINUE_STATE=os.path.join(d, "state"),
+                       AGENT_CONTINUE_HUB=hub_url)
+            log = os.path.join(d, "a.log")
+            open(log, "w").close()
+            try:
+                subprocess.run(tmux + ["new-session", "-d", "-s", "a", "-x", "80", "-y", "20", "-e",
+                                       f"AC_LOG={log}", f"{fake} --resume {SID}"], check=True)
+                pane = subprocess.run(tmux + ["list-panes", "-t", "a", "-F", "#{pane_id}"],
+                                      capture_output=True, text=True).stdout.strip()
+                if hub is not None:
+                    hub.states = {pane: hub_state}
+                out = subprocess.run([sys.executable, "-I", SCRIPT, "--timeout", "5"], env=env,
+                                     capture_output=True, text=True, timeout=30).stdout
+                time.sleep(0.3)
+                got = open(log).read()
+            finally:
+                stop_tmux()
+            return got, out
+
+    def test_hub_says_working_no_send(self):
+        hub = FakeHub()
+        try:
+            got, out = self.run_one(FAKE_AGENT, hub.url, hub, "running")
+        finally:
+            hub.close()
+        self.assertEqual(got, "", out)
+        self.assertNotIn("sent continue", out)
+
+    def test_hub_says_idle_sends_once(self):
+        hub = FakeHub()
+        try:
+            got, out = self.run_one(FAKE_AGENT, hub.url, hub, "idle")
+        finally:
+            hub.close()
+        self.assertEqual(got, "continue\n", out)
+        self.assertEqual(out.count("sent continue"), 1, out)
+
+    def test_hub_down_spinner_no_send(self):
+        got, out = self.run_one(SPINNER_AGENT, dead_url())
+        self.assertEqual(got, "", out)
+        self.assertNotIn("sent continue", out)
+
+
 class LiveTmux(unittest.TestCase):
     def test_sends_once_to_the_interrupted_pane(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as d:
@@ -111,7 +209,8 @@ class LiveTmux(unittest.TestCase):
             write(proj, SID + ".jsonl", CASES["pending tool_use"][0])
             write(proj, done_sid + ".jsonl", CASES["finished"][0])
             env = dict(os.environ, AGENT_CONTINUE_TMUX=" ".join(tmux), CLAUDE_CONFIG_DIR=os.path.join(d, "claude"),
-                       CODEX_HOME=os.path.join(d, "codex"), AGENT_CONTINUE_STATE=os.path.join(d, "state"))
+                       CODEX_HOME=os.path.join(d, "codex"), AGENT_CONTINUE_STATE=os.path.join(d, "state"),
+                       AGENT_CONTINUE_HUB=dead_url())
             logs = {}
             try:
                 for name, sid in (("int", SID), ("fin", done_sid)):

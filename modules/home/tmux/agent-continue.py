@@ -11,17 +11,25 @@
 # A marker per session id (~/.local/state/agent-continue/<id>) holds the last
 # entry already continued, so a later restore never re-sends for it.
 #
+# Busy agents are never sent to, whenever this runs: the local agent-hub
+# (GET $AGENT_CONTINUE_HUB/api/state, 3 s timeout) is asked for each pane's
+# state, and running/waiting/blocked/active panes are skipped until the timeout.
+# If the hub is unreachable the pane alone decides: "esc to interrupt" or a
+# spinner line (✶✻✽✢·* ... …) means busy; otherwise an empty input box is ready.
+#
 # Usage: agent-continue [--timeout SECONDS] [-n|--dry-run]
 # Env: AGENT_CONTINUE_TMUX (default "tmux"), CLAUDE_CONFIG_DIR, CODEX_HOME,
-#      AGENT_CONTINUE_STATE.
+#      AGENT_CONTINUE_STATE, AGENT_CONTINUE_HUB (default http://127.0.0.1:8765).
 import glob
 import json
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import time
+import urllib.request
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 CLAUDE_RE = re.compile(r"(?:^|[/ ])claude\S*\s(?:.*\s)?--resume[ =](" + UUID + ")")
@@ -29,6 +37,9 @@ CODEX_RE = re.compile(r"(?:^|[/ ])codex\S*\s(?:.*\s)?resume\s(" + UUID + ")")
 TMUX = shlex.split(os.environ.get("AGENT_CONTINUE_TMUX", "tmux"))
 CLAUDE_HOME = os.environ.get("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude"))
 CODEX_HOME = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
+HUB = os.environ.get("AGENT_CONTINUE_HUB", "http://127.0.0.1:8765").rstrip("/")
+BUSY_STATES = {"running", "waiting", "blocked", "active"}
+SPINNER_RE = re.compile(r"^\s*[✶✻✽✢·*]\s.*…")
 STATE = os.environ.get(
     "AGENT_CONTINUE_STATE",
     os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "agent-continue"),
@@ -144,10 +155,22 @@ def pane_agent(pane_pid, start_cmd):
     return None
 
 
+def hub_busy():
+    """Set of local pane ids the agent-hub reports as busy, or None if the hub is unreachable."""
+    try:
+        with urllib.request.urlopen(HUB + "/api/state", timeout=3) as r:
+            agents = json.load(r).get("agents") or []
+    except (OSError, ValueError, AttributeError):
+        return None
+    host = socket.gethostname()
+    return {a.get("pane") for a in agents if isinstance(a, dict)
+            and a.get("connection_id") in (host, "", None) and a.get("state") in BUSY_STATES}
+
+
 def ready(pane, kind):
-    """The agent's input box is drawn and empty."""
+    """The agent's input box is drawn and empty, and nothing on screen says it is working."""
     screen = tmux("capture-pane", "-p", "-t", pane).rstrip().splitlines()[-15:]
-    if any("esc to interrupt" in line for line in screen):
+    if any("esc to interrupt" in line or SPINNER_RE.match(line) for line in screen):
         return False
     if kind == "claude":
         return any(re.match(r"^\s*(?:│\s*)?[❯>]\s*(?:│\s*)?$", line) for line in screen)
@@ -198,7 +221,10 @@ def main(argv):
             else:
                 log(f"{pane} {kind} {sid}: interrupted, waiting for its input box")
                 pending[pane] = (kind, sid, key)
+        busy = hub_busy() if pending else set()
         for pane, (kind, sid, key) in list(pending.items()):
+            if busy and pane in busy:
+                continue  # the hub says it is working: never type into it
             if not ready(pane, kind):
                 continue
             del pending[pane]
@@ -217,7 +243,7 @@ def main(argv):
             break  # every agent found is handled; restores land within seconds
         time.sleep(1)
     for pane, (kind, sid, _) in pending.items():
-        log(f"{pane} {kind} {sid}: input box never appeared, gave up")
+        log(f"{pane} {kind} {sid}: busy or input box never appeared, gave up")
     return 0
 
 
