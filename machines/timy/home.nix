@@ -23,8 +23,8 @@
     withDuo = theme:
       pkgs.writeText "tmux-theme-${theme}-timy.conf" (
         builtins.replaceStrings
-        ["#(~/.local/bin/scripts/statusbar/cpu)"]
-        ["#(~/.local/bin/duo status 2>/dev/null)#(~/.local/bin/scripts/statusbar/cpu)"]
+        ["#{@status-info-${theme}}"]
+        ["#(~/.local/bin/duo status 2>/dev/null)#{@status-info-${theme}}"]
         (builtins.readFile ../../modules/home/tmux/theme-${theme}.conf)
       );
   in {
