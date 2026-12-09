@@ -10,10 +10,10 @@ For the full model and edge cases, see [syncthing.md](./syncthing.md).
 
 Managed hosts get these folders from [`modules/home/syncthing.nix`](../modules/home/syncthing.nix):
 
-- `vault` -> `~/vault`
-- `media` -> `~/Media`
-- `documents` -> `~/Documents`
-- `phone-dcim` -> `~/Media/Phone` as `receiveonly`
+- `vault` -> `~/doc/vault`
+- `media` -> `~/media`
+- `documents` -> `~/doc`
+- `phone-dcim` -> `~/media/phone` as `receiveonly`
 
 `razy` is the introducer. New repo-managed hosts only need to know about
 `razy`; Syncthing learns the rest of the mesh from it.
@@ -40,7 +40,7 @@ SOPS_AGE_KEY_FILE=~/.config/sops/age/keys.txt \
 ```bash
 systemctl --user status syncthing
 syncthing cli show system | jq -r .myID
-ls ~/vault ~/Media ~/Documents
+ls ~/doc/vault ~/media ~/doc
 ```
 
 What enrollment does:
@@ -89,8 +89,8 @@ Phones are manual. This repo does not manage them declaratively.
 
 Important behavior:
 
-- desktops receive `phone-dcim` into `~/Media/Phone`
-- local sorting moves files into `~/Media/{Pictures,Videos,Audio}`
+- desktops receive `phone-dcim` into `~/media/phone`
+- local sorting moves files into `~/media/{pictures,videos,audio}`
 - deleting old files from the phone later does not remove the sorted copies
 
 ---

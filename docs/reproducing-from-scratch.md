@@ -127,7 +127,7 @@ the new host for the rest of the mesh.
 
 ### Steady state
 
-- `~/vault/` is a syncthing-synced folder containing `vault.kdbx`,
+- `~/doc/vault/` is a syncthing-synced folder containing `vault.kdbx`,
   `vault.kdbx.key`, and any private notes.
 - `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, etc. are materialized from
   `secrets.yaml` at activation time into `/run/user/1000/secrets/` and
@@ -277,7 +277,7 @@ When the drive is plugged in and unlocked:
    - Regenerates `recovery-bundle.tar` on `RECOVERY`
    - Runs `restic backup ~/` to `RECOVERY`'s restic repo (excludes caches,
      node_modules, build artifacts per `~/.backup-excludes`)
-   - Runs `rsync -a --delete ~/Media/{Pictures,Videos,Music}/ /mnt/recovery/media/`
+   - Runs `rsync -a --delete ~/media/{pictures,videos,music}/ /mnt/recovery/media/`
      for media files
    - Sends a desktop notification when done (or on failure)
    - Unmounts (optional; the drive is auto-unlocked again next time)
@@ -395,7 +395,7 @@ The script:
 4. Uses the bundle's `nix-secrets-clone/` as the nix-secrets source:
    `nixos-rebuild switch --flake ... --override-input nix-secrets path:<bundle>/nix-secrets-clone`
 5. sops-nix decrypts `secrets.yaml` on activation using the adopted host key.
-6. Copies `vault.kdbx` and keyfile into `~/vault/`.
+6. Copies `vault.kdbx` and keyfile into `~/doc/vault/`.
 7. **Rotates away from the adopted identity**: generates a fresh host SSH
    key, writes its derived age key into `machines/defs.nix` via
    `admit-host --set-host-key`, runs `sops updatekeys`, then removes the
@@ -487,7 +487,7 @@ Rotation is therefore **overlap, verify, remove** — never cut over in one step
 No secret value actually needs to change — you are just removing a recipient
 from the encrypted file. But you **should** rotate any secret that was
 materialized onto the lost host's disk (API keys, tokens). Keep a list in
-`~/vault/notes/secrets-on-host-<hostname>.md` per host to make this tractable.
+`~/doc/vault/notes/secrets-on-host-<hostname>.md` per host to make this tractable.
 
 ### Scenario A2: reinstall an existing host from the bundle
 
@@ -593,13 +593,13 @@ profile, so after a rebuild a host gets:
 - `keepassxc` installed
 - Syncthing running with four declared folders:
   - `vault` — KeePassXC database, keyfile, notes (versioned, 10 copies)
-  - `media` — `~/Media` (bidirectional, excludes `Phone/`)
-  - `documents` — `~/Documents` (bidirectional)
-  - `phone-dcim` — `~/Media/Phone` (receive-only, phone ingest)
-- `phone-media-sort` systemd timer that copies files from `~/Media/Phone`
-  into `~/Media/{Pictures,Videos,Audio}` by MIME type every 15 minutes
-- Directories pre-created: `~/vault`, `~/Media/{Phone,Pictures,Videos,Audio}`,
-  `~/Documents`
+  - `media` — `~/media` (bidirectional, excludes `phone/`)
+  - `documents` — `~/doc` (bidirectional)
+  - `phone-dcim` — `~/media/phone` (receive-only, phone ingest)
+- `phone-media-sort` systemd timer that copies files from `~/media/phone`
+  into `~/media/{pictures,videos,audio}` by MIME type every 15 minutes
+- Directories pre-created: `~/doc/vault`, `~/media/{phone,pictures,videos,audio}`,
+  `~/doc`
 
 ### Introducer model
 
@@ -689,7 +689,7 @@ Since razy is the introducer, other hosts auto-discover the phone and
 receive `phone-dcim` as a receive-only folder. The `phone-media-sort`
 timer on each host sorts incoming files into the organized media tree.
 
-**Freeing phone space:** files moved out of `~/Media/Phone` by the sort
+**Freeing phone space:** files moved out of `~/media/phone` by the sort
 service won't re-download (receive-only folders don't auto-revert local
 changes). Delete old files on the phone directly whenever you need space;
 the sorted copies on desktops are unaffected.
@@ -699,9 +699,9 @@ the sorted copies on desktops are unaffected.
 After razy's first rebuild with syncthing running, create the vault:
 
 1. Open KeePassXC
-2. Create a new database at `~/vault/vault.kdbx`
+2. Create a new database at `~/doc/vault/vault.kdbx`
 3. Set a strong master password
-4. Add a keyfile at `~/vault/vault.kdbx.key`
+4. Add a keyfile at `~/doc/vault/vault.kdbx.key`
 5. The vault syncs to all peers automatically
 
 ---
@@ -816,7 +816,7 @@ The nix-config repo already has a VM test harness
 5. Test asserts:
    - New VM's age key is in `.sops.yaml` after enroll
    - `secrets.yaml` decryptable by new VM's host key
-   - `vault.kdbx` materializes in `~/vault/`
+   - `vault.kdbx` materializes in `~/doc/vault/`
    - `ANTHROPIC_API_KEY` is exported in the user's shell
    - The new VM can itself enroll a third VM (validates the
      "every trusted host can admit future hosts" property)
@@ -852,5 +852,5 @@ single VM — no peer needed for that test.
 | --- | -------------------------------------------- | ------------------------------------------------------------------- |
 | 16  | Drive mixes encrypted/unencrypted partitions | Yes (confirmed)                                                     |
 | 17  | Installer ISO scope                          | Spacy-style minimal GNOME + terminal + NetworkManager + offline installer |
-| 18  | Canonical media path                         | `~/Media/{Pictures,Videos,Music}/`                                  |
+| 18  | Canonical media path                         | `~/media/{pictures,videos,music}/`                                  |
 | 19  | Drive size                                   | ~900 GB, dedicated mostly to media mirror                           |

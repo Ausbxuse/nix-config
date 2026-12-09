@@ -34,7 +34,7 @@ Managed hosts declare four folders.
 
 ### `vault`
 
-- Path: `~/vault`
+- Path: `~/doc/vault`
 - Purpose: KeePassXC database, keyfile, notes
 - Mode: normal bidirectional sync
 - Versioning: `simple`, keep `10`
@@ -47,7 +47,7 @@ Use this for:
 
 ### `media`
 
-- Path: `~/Media`
+- Path: `~/media`
 - Purpose: personal media library
 - Mode: normal bidirectional sync
 - Special rule: ignores `/Phone`
@@ -57,22 +57,22 @@ folder with different semantics.
 
 ### `documents`
 
-- Path: `~/Documents`
+- Path: `~/doc`
 - Purpose: general document sync
 - Mode: normal bidirectional sync
 
 ### `phone-dcim`
 
-- Path: `~/Media/Phone`
+- Path: `~/media/phone`
 - Purpose: phone camera ingest landing zone
 - Mode on managed hosts: `receiveonly`
 
 Expected flow:
 
 1. phone uploads camera files
-2. desktop receives them into `~/Media/Phone`
-3. `phone-media-sort` copies them into `~/Media/Pictures`,
-   `~/Media/Videos`, or `~/Media/Audio`
+2. desktop receives them into `~/media/phone`
+3. `phone-media-sort` copies them into `~/media/pictures`,
+   `~/media/videos`, or `~/media/audio`
 4. phone can later delete its originals without affecting the sorted copy
 
 ---
@@ -107,14 +107,14 @@ Result:
 
 - the device keeps the same Syncthing identity across reinstalls
 - `razy` introduces it to the rest of the mesh
-- `vault`, `Media`, `Documents`, and `Media/Phone` exist immediately
+- `vault`, `media`, `doc`, and `media/phone` exist immediately
 
 ### Verify
 
 ```bash
 systemctl --user status syncthing
 syncthing cli show system | jq -r .myID
-ls ~/vault ~/Media ~/Documents
+ls ~/doc/vault ~/media ~/doc
 ```
 
 In the web UI at <http://127.0.0.1:8384>, confirm:
@@ -217,7 +217,7 @@ Recommended use:
 
 Why `send only` matters:
 
-- desktops treat `~/Media/Phone` as a disposable ingest area
+- desktops treat `~/media/phone` as a disposable ingest area
 - sorting or cleanup on desktops should not propagate destructive changes
   back to the phone's camera roll
 
@@ -276,15 +276,15 @@ Useful checks:
 Do this only once, on the first host in the mesh:
 
 1. Open KeePassXC.
-2. Create `~/vault/vault.kdbx`.
+2. Create `~/doc/vault/vault.kdbx`.
 3. Add a strong passphrase.
-4. Create `~/vault/vault.kdbx.key`.
+4. Create `~/doc/vault/vault.kdbx.key`.
 5. Leave Syncthing running so both files propagate.
 
 ### Join an additional host to an existing vault
 
 1. Bring the host into the mesh.
-2. Wait for `~/vault/vault.kdbx` and `~/vault/vault.kdbx.key` to arrive.
+2. Wait for `~/doc/vault/vault.kdbx` and `~/doc/vault/vault.kdbx.key` to arrive.
 3. Open the database with passphrase plus keyfile.
 
 ---
@@ -340,13 +340,13 @@ Expected state:
 If both sides are normal bidirectional folders, sorting and cleanup will
 fight with Syncthing.
 
-### Files disappeared from `~/Media/Phone`
+### Files disappeared from `~/media/phone`
 
 That is expected if local post-processing moved them out of the ingest
-folder. Treat `~/Media/Phone` as a landing zone, not the long-term store.
+folder. Treat `~/media/phone` as a landing zone, not the long-term store.
 
 Look in:
 
-- `~/Media/Pictures`
-- `~/Media/Videos`
-- `~/Media/Audio`
+- `~/media/pictures`
+- `~/media/videos`
+- `~/media/audio`

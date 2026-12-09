@@ -83,7 +83,7 @@ After step 2, NEWHOST has:
 
 - **KeePassXC** installed
 - **syncthing** running with the `vault` folder declared
-- `~/vault/` existing but empty (first host ever) or auto-populated by
+- `~/doc/vault/` existing but empty (first host ever) or auto-populated by
   syncthing from another mesh peer (subsequent hosts)
 
 ### First host in the mesh — create the vault
@@ -91,21 +91,21 @@ After step 2, NEWHOST has:
 Open KeePassXC from the application launcher:
 
 1. **Database → New Database**
-2. Save as `~/vault/vault.kdbx`
+2. Save as `~/doc/vault/vault.kdbx`
 3. Set a strong master passphrase (memorized)
 4. **Database → Database Security → Security → Add additional protection →
-   Key File → Create**, save as `~/vault/vault.kdbx.key`
+   Key File → Create**, save as `~/doc/vault/vault.kdbx.key`
 5. Leave KeePassXC open; syncthing will pick up the new files on its next
    scan (~10 s).
 
 ### Subsequent hosts — unlock the synced vault
 
-Wait for syncthing to sync `~/vault/` from a peer (watch
-`~/vault/vault.kdbx` appear). Then:
+Wait for syncthing to sync `~/doc/vault/` from a peer (watch
+`~/doc/vault/vault.kdbx` appear). Then:
 
 1. Open KeePassXC → **Database → Open**
-2. Select `~/vault/vault.kdbx`
-3. Enter passphrase + point at `~/vault/vault.kdbx.key` as the key file
+2. Select `~/doc/vault/vault.kdbx`
+3. Enter passphrase + point at `~/doc/vault/vault.kdbx.key` as the key file
 
 ### TOTP codes
 
@@ -127,7 +127,7 @@ To read a TOTP code:
    after 10 s)
 
 Phone parity: install **KeePass2Android Offline** on the phone, point it
-at `~/vault/vault.kdbx` once the phone is a syncthing mesh peer. Same
+at `~/doc/vault/vault.kdbx` once the phone is a syncthing mesh peer. Same
 database, same TOTP entries, same passphrase + keyfile.
 
 ### Environment secrets (API keys, etc.)
@@ -150,7 +150,7 @@ These come from sops-nix via zsh integration; no manual step.
 ```bash
 nix run ~/src/public/nix-config#validate-host
 sudo ls /run/secrets/               # decrypted secrets
-ls ~/vault/                         # vault.kdbx present
+ls ~/doc/vault/                         # vault.kdbx present
 systemctl --user status syncthing
 ```
 

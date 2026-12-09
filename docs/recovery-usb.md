@@ -69,9 +69,9 @@ The service:
    - Host SSH keys (your sops trust anchor)
    - Git mirror of nix-config
    - Git mirror of nix-secrets
-   - Entire `~/vault/` (KeePassXC database + keyfile + notes)
+   - Entire `~/doc/vault/` (KeePassXC database + keyfile + notes)
 3. Runs `restic backup ~/` (excludes caches, build artifacts, media)
-4. Rsyncs `~/Media/{Pictures,Videos,Music,Audio}/` to the drive
+4. Rsyncs `~/media/{pictures,videos,music,audio}/` to the drive
 5. Sends a desktop notification when done
 6. Unmounts
 
@@ -129,7 +129,7 @@ restic snapshots
 restic ls latest
 
 # Restore specific files
-restic restore latest --target /tmp/restore --include "Documents/important.pdf"
+restic restore latest --target /tmp/restore --include "doc/important.pdf"
 
 # Restore everything
 restic restore latest --target /tmp/restore
@@ -139,9 +139,9 @@ restic restore latest --target /tmp/restore
 
 ```bash
 sudo mount UUID=<recovery-uuid> /mnt/recovery
-cp /mnt/recovery/media/Pictures/photo.jpg ~/Media/Pictures/
+cp /mnt/recovery/media/pictures/photo.jpg ~/media/pictures/
 # or restore all media:
-rsync -a /mnt/recovery/media/ ~/Media/
+rsync -a /mnt/recovery/media/ ~/media/
 ```
 
 **What about corrupted files overwriting good backups?**
@@ -166,8 +166,8 @@ If you do run a backup with corrupted files:
 | Data                                    | Backup method        | Versioned?                           | Safe from corruption?                           |
 | --------------------------------------- | -------------------- | ------------------------------------ | ----------------------------------------------- |
 | `~/` (minus Media, caches)              | restic snapshots     | Yes (10 last + daily/weekly/monthly) | Yes                                             |
-| `~/Media/{Pictures,Videos,Music,Audio}` | rsync mirror         | No (latest only)                     | No                                              |
+| `~/media/{pictures,videos,music,audio}` | rsync mirror         | No (latest only)                     | No                                              |
 | Host SSH keys                           | recovery bundle      | No (latest only)                     | N/A (keys don't corrupt)                        |
 | nix-config                              | git mirror in bundle | Yes (full git history)               | Yes                                             |
 | nix-secrets                             | git mirror in bundle | Yes (full git history)               | Yes                                             |
-| `~/vault/`                              | copy in bundle       | No (latest only)                     | Partially (syncthing versioning on other hosts) |
+| `~/doc/vault/`                              | copy in bundle       | No (latest only)                     | Partially (syncthing versioning on other hosts) |

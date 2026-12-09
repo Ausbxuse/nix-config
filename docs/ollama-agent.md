@@ -48,7 +48,7 @@ codex-local
 
 The default shell value comes from `home.sessionVariables.CODEX_LOCAL_MODEL` in
 `machines/razy/home.nix`, but `codex-local` reads the model at launch time
-instead of pinning it in `~/.codex/config.toml`.
+instead of pinning it in `$CODEX_HOME/config.toml` (`~/.local/share/codex`).
 
 If you want the docked preloader to keep a different model hot by default, set
 `services.ollama-agent.preloadModel` and rebuild.
