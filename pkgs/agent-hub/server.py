@@ -30,7 +30,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import screen_reader
 import bridge
@@ -52,6 +52,7 @@ from projects import project_context, search_agents, ProjectIdentity
 from task_facts import TaskFacts
 from lookup import LookupCache, token_usage
 from federation import Mesh, read_config
+import background
 import transcripts
 from transcripts import Transcripts
 from updates import Updates
@@ -644,6 +645,14 @@ class Hub:
         if connection['kind'] != 'local':
             raise bridge.BridgeError('Files require a hub service on this host')
         return agent
+
+    def background(self, agent_id):
+        """The agent's background shells (Claude only; Codex has none yet), from its own session."""
+        connection, agent = self.lookup(agent_id)
+        if connection['kind'] != 'local' or agent.get('runtime') != 'claude':
+            return []
+        identity = self.transcripts.claude_sessions.binding(agent, connection)
+        return background.shells(identity['path']) if identity else []
 
     def thumbnail(self, agent_id, path):
         if self.mesh:
@@ -1898,6 +1907,8 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 return
+            if (shells := re.fullmatch(r'/api/agents/([^/]{1,512})/background', path.path)):
+                return self.json(self.hub.background(unquote(shells.group(1))))
             if path.path == '/api/backup':
                 if self.headers.get('Authorization') or self.headers.get('X-Hub-Peer'):
                     return self.json({'error': 'Recovery is available to trusted browser clients only'}, 403)
