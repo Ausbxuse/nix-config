@@ -429,8 +429,15 @@ vim.lsp.config.typos = {
 }
 enable 'typos'
 
+-- harper-ls (2.13) stays up after its stdin closes once it has been initialized, so every nvim
+-- that died without an LSP `exit` (killed test and headless sessions) left one behind: 373 on
+-- timy, 10 December, all orphaned to PID 1. setpriv --pdeathsig makes it die with its nvim.
+local harper = { 'harper-ls', '-s' }
+if vim.fn.executable 'setpriv' == 1 then
+  harper = vim.list_extend({ 'setpriv', '--pdeathsig', 'TERM' }, harper)
+end
 vim.lsp.config.harper = {
-  cmd = { 'harper-ls', '-s' },
+  cmd = harper,
   filetypes = { 'markdown', 'text', 'rst' },
 }
 enable 'harper'
