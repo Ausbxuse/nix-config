@@ -498,6 +498,33 @@ class Hub:
         with self.transcripts.lock:
             self.transcripts.scanned = 0
 
+    def launched(self, config, result):
+        """spawnwin: what a launch replies: its pane and tmux window, and its agent as the hub
+        lists it from now on (a client opens and focuses its window off the reply, not a scan
+        later, seconds away). The scan the action holds up (recovery takes action_lock) is woken
+        to observe it fully."""
+        key = config['id']
+        out = {'pane': result['pane'], 'session': result['session'], 'connection_id': key,
+               **({'window': result['window']} if result.get('window') else {})}
+        try:
+            agent = next((a for a in bridge.list_agents(config) if a['pane'] == result['pane']), None)
+        except bridge.BridgeError:
+            agent = None
+        if agent:
+            agent.update(preview='', changed_at=time.time())
+            if config['kind'] == 'local':
+                agent['project_key'] = self.project_identity.key(agent.get('cwd'), key)
+            with self.lock:
+                entry = self.connections.get(key)
+                if entry is not None and all(a['id'] != agent['id'] for a in entry['agents']):
+                    entry['agents'] = entry['agents'] + [agent]
+            agent = {**copy.deepcopy(agent), 'connection_online': True, 'mark': {}, 'needs_attention': False,
+                     'acknowledged': False}
+            agent['display_title'] = display_title(agent)
+            out.update(agent=agent, agent_id=agent['id'])
+        self.scan_wake.setdefault(key, threading.Event()).set()
+        return out
+
     def refresh(self):
         errors = []
         operations = [("This host", self.refresh_local)]
@@ -1244,7 +1271,8 @@ class Hub:
                     raise bridge.BridgeError("Unknown action.")
             self.event("action", text, agent_id)
             return {"ok": True, "message": text, **({'delivery': delivery} if kind == 'queue' else {}), **({"branch_session": result["session"]} if kind == "fork" else {}),
-                    **({'launched': {'pane': result['pane'], 'session': result['session'], 'connection_id': config['id']}} if kind in ('launch', 'handoff_start') else {})}
+                    **({'launched': self.launched(config, result) if kind == 'launch' else
+                        {'pane': result['pane'], 'session': result['session'], 'connection_id': config['id']}} if kind in ('launch', 'handoff_start') else {})}
 
     def start_supervisor(self, query, selected="", allow_actions=False, request_id="", clarification_id="", voice=False, attachments=None):
         if not isinstance(query, str) or not query.strip() or len(query) > 8000:

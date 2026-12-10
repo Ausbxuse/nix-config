@@ -1079,22 +1079,25 @@ def agent_window(connection, cwd, command, state, summary, pane=""):
     # Each new agent is a window of one session (AGENT_SESSION), not a session of its own.
     name = AGENT_SESSION
     window = cwd.rstrip("/").split("/")[-1] or "agent"
+    window_id = ""
     if pane:
         run(connection, ["respawn-pane", "-k", "-t", pane, "-c", cwd, shlex.join(command)])
     else:
         try:
             run(connection, ["has-session", "-t", "=" + name])
             result = run(connection, ["new-window", "-d", "-t", "=" + name + ":", "-n", window,
-                                      "-c", cwd, "-P", "-F", "#{pane_id}", shlex.join(command)])
+                                      "-c", cwd, "-P", "-F", "#{pane_id} #{window_id}", shlex.join(command)])
         except BridgeError:
             result = run(connection, ["new-session", "-d", "-s", name, "-n", window,
-                                      "-c", cwd, "-P", "-F", "#{pane_id}", shlex.join(command)])
-        pane = result.strip()
+                                      "-c", cwd, "-P", "-F", "#{pane_id} #{window_id}", shlex.join(command)])
+        # (tmux's new-window: the window exists when it returns; -d leaves his own view alone,
+        # valerie focuses its window off this reply)
+        pane, _, window_id = result.strip().partition(" ")
     run(connection, ["set-option", "-p", "-t", pane, "@pane-role", "agent", ";",
                      "set-option", "-w", "-t", pane, "@agent-pane", pane, ";",
                      "set-option", "-w", "-t", pane, "@agent-state", state, ";",
                      "set-option", "-w", "-t", pane, "@agent-summary", summary[:180]])
-    return {"pane": pane, "session": name}
+    return {"pane": pane, "session": name, "window": window_id}
 
 
 # The states the tmux status bar colours, in workbench.sh's words.
