@@ -341,6 +341,12 @@ class Hub:
                 tick_at, signatures = time.time(), now
                 idle = 0 if full or dirty or time.monotonic() - self.looked_at < 10 else idle + 1
                 if not full and not dirty:
+                    # This tick read the server and found nothing moved: the agents are as fresh
+                    # as this read. Without it last_seen moved only with the FULL_SCAN full scans,
+                    # and a quiet host went stale (past 15 s) for half of every 30 s.
+                    with self.lock:
+                        if connection_id in self.connections and self.connections[connection_id]["status"] == "online":
+                            self.connections[connection_id]["last_seen"] = time.time()
                     with self.scan_changed:
                         self.scanned[connection_id] = started
                         self.scan_changed.notify_all()

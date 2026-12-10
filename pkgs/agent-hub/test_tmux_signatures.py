@@ -83,6 +83,24 @@ class SignatureScanTest(unittest.TestCase):
             self.assertLessEqual(len(self.lists), 10 / .25 / 2)
         self.run_hub(body)
 
+    def test_quiet_ticks_keep_the_connection_fresh(self):
+        # A tick that finds nothing changed still read the server: last_seen moves with it, not
+        # only with the FULL_SCAN (30 s) full scans. Else a quiet host goes "stale" (past 15 s)
+        # for half of every 30 s (timy, 10 December: ages 2..28 s, then reset).
+        self.tmux("kill-window", "-t", "t:2")
+
+        def body(hub, panes):
+            time.sleep(2.5)
+            self.calls.clear()
+            ages = []
+            for _ in range(24):
+                time.sleep(.25)
+                ages.append(time.time() - hub.connections["sig"]["last_seen"])
+            self.assertEqual(self.calls, [])  # (no full scan in this window: the ticks alone)
+            self.assertLess(max(ages), 2.0, [round(a, 1) for a in ages])  # one backed-off tick: 1.25 s
+            self.assertEqual(hub.connections["sig"]["status"], "online")
+        self.run_hub(body)
+
     def test_printf_captures_only_that_pane_and_in_place_redraws_count(self):
         def body(hub, panes):
             time.sleep(2)
