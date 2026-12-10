@@ -47,6 +47,18 @@ if tool == "Bash":
         block("~/.claude/hooks and settings.json are Home Manager's: a plain file there breaks `just sys` (would be clobbered); edit nix-config and let `just sys` install it")
     if re.search(r"prime\.sync|prime-select\s+nvidia", c):
         block("razy stays on PRIME offload")
+    # 2026-12-10 an agent's local milkyway build held razy at 16 W on battery; timy is the builder
+    try:
+        unplugged = open("/sys/class/power_supply/BAT0/status").read().strip() == "Discharging"
+    except OSError:
+        unplugged = False
+    if unplugged:
+        m = re.search(at + r"(?:nix\s+(?:build|flake\s+check)|nix-build|nixos-rebuild\s+(?:build|switch|test|boot))\b[^;&|]*", c, re.M)
+        if m and not re.search(r"\bssh\b", c[:m.end()]) and not re.search(r"(?:--max-jobs|-j)\s*0\b", m.group(0)):
+            block("razy is on battery: build on timy, add --max-jobs 0 (timy is the remote builder) or run it over ssh timy")
+        m = re.search(at + r"(?:cargo\s+(?:\+\S+\s+)?(?:build|test|check|clippy|run|bench|nextest|doc)|go\s+(?:build|test|install))\b", c, re.M)
+        if m and not re.search(r"\bssh\b", c[:m.end()]):
+            block("razy is on battery: compile on timy (ssh timy, or the repo's remote check script), not locally")
 
 if tool in ("Edit", "Write", "MultiEdit"):
     path = inp.get("file_path", "")
