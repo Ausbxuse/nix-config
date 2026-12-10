@@ -54,8 +54,8 @@ if tool == "Bash":
         unplugged = False
     if unplugged:
         m = re.search(at + r"(?:nix\s+(?:build|flake\s+check)|nix-build|nixos-rebuild\s+(?:build|switch|test|boot))\b[^;&|]*", c, re.M)
-        if m and not re.search(r"\bssh\b", c[:m.end()]) and not re.search(r"(?:--max-jobs|-j)\s*0\b", m.group(0)):
-            block("razy is on battery: build on timy, add --max-jobs 0 (timy is the remote builder) or run it over ssh timy")
+        if m and not re.search(r"\bssh\b", c[:m.end()]) and not re.search(r"(?:--max-jobs|-j)\s*0\b|--build-host|--store\s+ssh", m.group(0)):
+            block("razy is on battery: build on timy, add --max-jobs 0 (timy is the remote builder), --build-host timy, or run it over ssh timy")
         m = re.search(at + r"(?:cargo\s+(?:\+\S+\s+)?(?:build|test|check|clippy|run|bench|nextest|doc)|go\s+(?:build|test|install))\b", c, re.M)
         if m and not re.search(r"\bssh\b", c[:m.end()]):
             block("razy is on battery: compile on timy (ssh timy, or the repo's remote check script), not locally")
