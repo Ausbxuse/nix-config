@@ -62,9 +62,12 @@ class Handoffs:
 
     def snapshot(self, agents):
         now, priority = self.clock(), self.priority()
-        with self.hub.db() as db:
-            marks = {row['id']: dict(row) for row in db.execute('SELECT * FROM handoff_marks')}
-            observations = {row['id']: json.loads(row['value']) for row in db.execute('SELECT * FROM watch_observations')}
+        def compute():
+            with self.hub.db() as db:
+                return ({row['id']: dict(row) for row in db.execute('SELECT * FROM handoff_marks')},
+                        {row['id']: json.loads(row['value']) for row in db.execute('SELECT * FROM watch_observations')})
+        keep = getattr(type(self.hub), 'cached', None)
+        marks, observations = keep(self.hub, 'handoff-inputs', ('handoff_marks', 'watch_observations'), compute, shared=True) if callable(keep) else compute()
         items = []
         for agent in agents:
             kind = handoff_state(agent)

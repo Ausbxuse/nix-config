@@ -269,8 +269,11 @@ class Mesh:
         if self.is_worker:
             return {'owner': self.node_id, 'epoch': 1}
         authority = {'owner': self.config['supervisor_owner'], 'epoch': 1}
-        with self.hub.db() as db:
-            rows = [dict(row) for row in db.execute("SELECT * FROM journal WHERE kind='leadership'")]
+        def leadership():
+            with self.hub.db() as db:
+                return [dict(row) for row in db.execute("SELECT * FROM journal WHERE kind='leadership'")]
+        keep = getattr(type(self.hub), 'cached', None)
+        rows = keep(self.hub, 'leadership', ('journal',), leadership, shared=True) if callable(keep) else leadership()
         rows.sort(key=lambda row: (json.loads(row['payload']).get('epoch', 0), row['origin'], row['seq']))
         for row in rows:
             candidate = json.loads(row['payload'])

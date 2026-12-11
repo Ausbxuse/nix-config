@@ -261,6 +261,29 @@ class RoutingTests(unittest.TestCase):
             with self.assertRaises(bridge.BridgeError):
                 bridge.rename(self.local, agent, name)
 
+    def test_inbox_read_with_no_new_notices_is_cached_and_a_write_shows_at_once(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Hub, "save_connection"):
+            hub = Hub(directory)
+            try:
+                with hub.db() as db:
+                    db.executemany("INSERT INTO notifications(id,dedupe,kind,title,body,agent_id,created,target) VALUES(?,?,?,?,?,?,?,?)",
+                                   [(f"n{i}", f"d{i}", "done", f"Task {i}", "x" * 400, "local:a", i, json.dumps({"handoff_id": f"h{i}", "quiet": i % 2 == 0}))
+                                    for i in range(3000)])
+                first = hub.watcher.state()
+                started = time.perf_counter()
+                for _ in range(10):
+                    again = hub.watcher.state()
+                    hub.handoffs.snapshot([])
+                self.assertLess((time.perf_counter() - started) / 10, .01)
+                self.assertEqual(again["items"], first["items"])
+                again["items"][0]["title"] = "UI mutation"  # (callers get their own copy)
+                self.assertEqual(hub.watcher.state()["items"][0]["title"], first["items"][0]["title"])
+                hub.watcher.emit("new", "done", "Fresh notice", "Observed output", "local:b")
+                self.assertEqual(hub.watcher.state()["items"][0]["title"], "Fresh notice")
+                self.assertEqual(hub.watcher.state()["unread"], first["unread"] + 1)
+            finally:
+                hub.close()
+
     def test_watch_updates_join_chat_without_copying_or_replaying(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(Hub, "save_connection"):
             hub = Hub(directory)

@@ -7,6 +7,7 @@ Python's standard library is the only application dependency.
 
 import argparse
 import base64
+import collections
 import copy
 import errno
 import hashlib
@@ -118,6 +119,7 @@ class Hub:
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.state_dir.chmod(0o700)
         self.db_path = self.state_dir / "hub.sqlite"
+        self.cache_lock, self.generations, self.read_cache = threading.Lock(), collections.Counter(), {}
         self.lock = threading.RLock()
         self.updates = Updates()
         self.peer_updates = Updates()
@@ -231,11 +233,40 @@ class Hub:
         # WAL stays consistent without an fsync per commit; a power cut can
         # lose only the last moments of polling state.
         db.execute("PRAGMA synchronous=NORMAL")
+        written = set()
+        db.set_trace_callback(lambda sql: self.note_write(sql, written))
         try:
             with db:
                 yield db
         finally:
             db.close()
+            # Counted once committed (or rolled back): a reader that saw the old count may
+            # have cached the old rows, and the new count makes the next read miss.
+            if written:
+                with self.cache_lock:
+                    for table in written:
+                        self.generations[table] += 1
+
+    WRITES = re.compile(r'\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b(?:\s+OR\s+\w+)?\s+(?:INTO\s+|FROM\s+)?(\w+)', re.I)
+
+    def note_write(self, sql, written):
+        if match := self.WRITES.match(sql):
+            written.add(match[1].lower())
+
+    def cached(self, key, tables, compute, until=None, clock=time.time, shared=False):
+        """compute(), again only after a write to one of `tables` (any connection of this hub's
+        db()) or at `until` (wall time). The live feed reads the inbox, the handoffs and the
+        assistant's state about once a second; rebuilding them from sqlite each time cost
+        a tenth of a second and 30 MB of reads."""
+        with self.cache_lock:
+            version = tuple(self.generations[table] for table in tables)
+            hit = self.read_cache.get(key)
+        if hit and hit[0] == version and clock() < hit[1]:
+            return hit[2] if shared else copy.deepcopy(hit[2])  # (shared: the caller only reads it)
+        value = compute()
+        with self.cache_lock:
+            self.read_cache[key] = (version, until if until is not None else float('inf'), value)
+        return value if shared else copy.deepcopy(value)
 
     def event(self, kind, text, agent_id=""):
         if self.mesh:

@@ -13,6 +13,12 @@ from bridge import BridgeError, handoff_state
 from task_facts import digest, visible
 from spoken_reply import unique_object, READ_ONLY_CONFIG
 
+def cached(hub, key, tables, compute, until=None, clock=time.time, shared=False):
+    """hub.cached when the hub keeps a read cache (the real one does; test doubles need not)."""
+    keep = getattr(type(hub), 'cached', None)
+    return keep(hub, key, tables, compute, until, clock, shared) if callable(keep) else compute()
+
+
 ROOT = Path(__file__).resolve().parent
 MODES = {'normal', 'driving', 'focus', 'quiet'}
 TERMINAL = {'response', 'paused', 'closed', 'unconfirmed'}
@@ -123,7 +129,23 @@ class Assistant:
         if hasattr(self.hub, 'live'):
             self.hub.live.wake()
 
+    TABLES = ('assistant_settings', 'assistant_records', 'assistant_commitments', 'assistant_reports', 'journal')
+
+    def expiry(self):
+        """When state() changes without a write: the attention mode or a record running out."""
+        def compute():
+            mode = self.setting('attention', {})
+            ends = [mode.get('until', 0)] + [r.get('until') or 0 for r in self.values('assistant_records')]
+            return sorted(ends)
+        ends = cached(self.hub, 'assistant-ends', self.TABLES, compute, shared=True)
+        now = self.clock()
+        return next((end for end in ends if end > now), float('inf'))
+
     def state(self):
+        value = cached(self.hub, 'assistant-state', self.TABLES, self._state, self.expiry(), self.clock)
+        return {**value, 'error': self.error} if value.get('available') else value
+
+    def _state(self):
         if not self.eligible():
             return {'available': False}
         now = self.clock()
@@ -424,10 +446,13 @@ class Assistant:
             record['updated'] = self.clock()
             self.progress(record, before)
 
-    def reports(self):
-        with self.hub.db() as db:
-            rows = db.execute("SELECT value FROM assistant_reports ORDER BY json_extract(value,'$.created') DESC LIMIT 200").fetchall()
-        return {r['id']: r for r in (json.loads(row[0]) for row in rows)}
+    def reports(self, shared=False):
+        """shared: read only (decorate, enrich_handoffs), so no copy of 200 reports per read."""
+        def compute():
+            with self.hub.db() as db:
+                rows = db.execute("SELECT value FROM assistant_reports ORDER BY json_extract(value,'$.created') DESC LIMIT 200").fetchall()
+            return {r['id']: r for r in (json.loads(row[0]) for row in rows)}
+        return cached(self.hub, 'assistant-reports', ('assistant_reports',), compute, shared=shared)
 
     def may_interrupt(self, row, report=None, state=None, *, wait_for_summary=True):
         state = state or self.state()
@@ -444,7 +469,7 @@ class Assistant:
     def decorate(self, rows):
         if not self.eligible():
             return rows
-        reports, state = self.reports(), self.state()
+        reports, state = self.reports(shared=True), self.state()
         for row in rows:
             report = reports.get(row['id'])
             if report and report.get('summary_requested') and report.get('summary'):
@@ -459,9 +484,11 @@ class Assistant:
         if not self.eligible():
             return items
         state = self.state()
-        reports = {r.get('handoff_id'): r for r in self.reports().values()}
-        with self.hub.db() as db:
-            quiet = {json.loads(row[0]).get('handoff_id') for row in db.execute("SELECT target FROM notifications WHERE duplicate_of='' AND json_extract(target,'$.quiet')=1")}
+        reports = {r.get('handoff_id'): r for r in self.reports(shared=True).values()}
+        def compute():
+            with self.hub.db() as db:
+                return {json.loads(row[0]).get('handoff_id') for row in db.execute("SELECT target FROM notifications WHERE duplicate_of='' AND json_extract(target,'$.quiet')=1")}
+        quiet = cached(self.hub, 'quiet-handoffs', ('notifications',), compute, shared=True)
         for item in items:
             report = reports.get(item['id'])
             item['interrupt'] = item['id'] not in quiet and self.may_interrupt({**item, 'created': item['created']}, report, state)

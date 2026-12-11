@@ -18,6 +18,13 @@ HOST_OFFLINE_DELAY = 60
 MISSING_AGENT_DELAY = 30
 
 
+
+def cached(hub, key, tables, compute, until=None, clock=time.time, shared=False):
+    """hub.cached when the hub keeps a read cache (the real one does; test doubles need not)."""
+    keep = getattr(type(hub), 'cached', None)
+    return keep(hub, key, tables, compute, until, clock, shared) if callable(keep) else compute()
+
+
 def agent_scope(identity):
     """A CLI restart in the same tmux pane is still the same work surface."""
     match = re.fullmatch(r'(.+:%\d+:\d+:@\d+)(?::\d*)?', identity)
@@ -225,6 +232,16 @@ class Watcher:
         return not mesh or (not mesh.is_worker and mesh.authority()["owner"] == mesh.node_id)
 
     def state(self):
+        assistant = getattr(self.hub, 'assistant', None)
+        until = assistant.expiry() if assistant else None
+        rows, unread, unhandled, handled, pending, latest = cached(
+            self.hub, 'inbox', ('notifications',) + (assistant.TABLES if assistant else ()), self.inbox, until, self.clock)
+        return {"enabled": self.enabled, "eligible": self.eligible(), "checked_at": self.checked,
+                "error": self.error, "push_error": self.push_error, "unread": unread, "unhandled": unhandled, "handled": handled,
+                "push_available": bool(self.relay) and self.eligible(), "push_pending": pending,
+                "push_status": dict(self.push_status), "push_latest": latest, "items": rows}
+
+    def inbox(self):
         with self.hub.db() as db:
             rows = [dict(row) for row in db.execute("SELECT * FROM (SELECT id,kind,title,body,agent_id,created,read_at,handled_at,target FROM notifications WHERE duplicate_of='' AND handled_at IS NULL ORDER BY created DESC LIMIT 60) UNION ALL SELECT * FROM (SELECT id,kind,title,body,agent_id,created,read_at,handled_at,target FROM notifications WHERE duplicate_of='' AND handled_at IS NOT NULL ORDER BY created DESC LIMIT 60) ORDER BY created DESC")]
             unread = db.execute("SELECT count(*) FROM notifications WHERE duplicate_of='' AND read_at IS NULL").fetchone()[0]
@@ -237,10 +254,7 @@ class Watcher:
             row['target'] = json.loads(row['target'])
         if hasattr(self.hub, 'assistant'):
             rows = self.hub.assistant.decorate(rows)
-        return {"enabled": self.enabled, "eligible": self.eligible(), "checked_at": self.checked,
-                "error": self.error, "push_error": self.push_error, "unread": unread, "unhandled": unhandled, "handled": handled,
-                "push_available": bool(self.relay) and self.eligible(), "push_pending": pending,
-                "push_status": dict(self.push_status), "push_latest": dict(latest) if latest else None, "items": rows}
+        return rows, unread, unhandled, handled, pending, dict(latest) if latest else None
 
     def update(self, value):
         if 'attention' in value:

@@ -159,6 +159,24 @@ class LiveFeedTests(unittest.TestCase):
             stop.set();feed.close()
             feed.thread.join(2)
 
+    def test_an_unchanged_stretch_reads_the_state_once_while_quiet_scans_slide_the_deadline(self):
+        # Quiet scans keep last_seen moving, so the stale deadline is always just ahead. Reading
+        # the whole state at each deadline found nothing (timy: a full read every ~14 s), and at
+        # 0.3 s ahead (scaled here) one read a second.
+        stop = threading.Event()
+        feed = LiveFeed(lambda: {'connections': [{'id': 'timy', 'status': 'online'}]}, lambda *_: {}, stop,
+                        deadline=lambda: time.time() + .3)
+        try:
+            with feed.subscribe():
+                time.sleep(3)
+                self.assertLessEqual(feed.reads[('state',)], 2)
+                feed.wake()  # a real change still reads at once
+                time.sleep(.3)
+                self.assertEqual(feed.reads[('state',)], 2)
+        finally:
+            stop.set();feed.close()
+            feed.thread.join(2)
+
     def test_federation_fingerprint_ignores_liveness_and_timers(self):
         from federation import Mesh
         one = {'connections': [{'id': 'razy', 'status': 'online', 'last_seen': 1}],

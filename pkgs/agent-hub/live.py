@@ -104,12 +104,16 @@ class LiveFeed:
         self.events, self.bytes, self.sequence = deque(), 0, 0
         self.epoch, self.thread = secrets.token_hex(8), None
         self.listeners = []  # called on every wake (the peer long-poll waiters)
+        self.woken = set()  # (the state was woken since its last read, not only due)
+        self.read_at = {}
         self.updates = Updates(limit=96, byte_limit=16*1024*1024)
 
     def wake(self, agents=None):
         """Read every topic now, or with agents, the state and those agents' previews."""
         for listener in self.listeners:
             listener()
+        with self.condition:
+            self.woken.add(('state',))
         if agents is None:
             self.urgent = True
         else:
@@ -131,6 +135,7 @@ class LiveFeed:
     def refresh(self, topic):
         changed = True
         self.reads[topic] += 1
+        self.read_at[topic] = time.monotonic()
         try:
             value = self.snapshot() if topic == ('state',) else self.preview(*topic[1:])
             changed = self.publish(topic, value)
@@ -150,6 +155,22 @@ class LiveFeed:
             # (`changed` no longer polls: whatever changed it wakes it again.)
             self.backoff[topic] = (1 if again else interval, due)
         self.dirty.set()  # (the loop sleeps until the earliest due: this read's is new)
+
+    def held(self, topic):
+        """A state read that came due at the stale deadline, when every connection was seen again
+        since: put off to the new deadline. (Quiet scans keep last_seen moving, so the deadline
+        slid ahead and the state was read in full every ~14 s for nothing.) Under the condition."""
+        if not self.deadline or topic not in self.read_at:
+            return False
+        try:
+            when = self.deadline()
+        except Exception:
+            return False
+        left = (when - time.time()) if when is not None else 0  # (no deadline: something may have gone)
+        if left <= 0 or time.monotonic() - self.read_at[topic] >= self.idle:
+            return False  # (stale now, or the idle safety read is due)
+        self.backoff[topic] = (1, time.monotonic() + min(left + .05, self.idle))
+        return True
 
     def next_read(self, topic):
         """Seconds until the safety read of a topic nobody woke."""
@@ -209,7 +230,11 @@ class LiveFeed:
                             if urgent:  # as soon as the one-read-a-second spacing allows
                                 interval, due = 1, min(due, self.started.get(topic, 0) + 1)
                                 self.backoff[topic] = (interval, due)
+                            if now >= due and topic == ('state',) and not urgent and topic not in self.woken and self.held(topic):
+                                continue  # due only for staleness, and nothing went stale: no read
                             if now >= due:
+                                if topic == ('state',):
+                                    self.woken.discard(topic)
                                 self.backoff[topic] = (interval, float('inf'))  # until this read finishes
                                 self.started[topic] = now
                                 self.pending[topic] = pool.submit(self.refresh, topic)
