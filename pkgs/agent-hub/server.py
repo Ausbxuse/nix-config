@@ -436,12 +436,16 @@ class Hub:
             # Only the connection's reachability: other fields tick (claude_usage.checked_at).
             rest = digest([seen.get('status'), seen.get('error')])
             last_rest, last_agents = scan_digest.get(connection_id, (None, {}))
+            changed = None
             if rest != last_rest or agents.keys() != last_agents.keys():
                 self.live.wake()
+                changed = True
             elif changed := {key for key, value in agents.items() if last_agents.get(key) != value}:
                 self.live.wake(agents=changed)
             scan_digest[connection_id] = (rest, agents)
-            if hasattr(self, 'watcher'):
+            # Only a change wakes the notice watcher; its own second-by-second tick covers the
+            # settle delays. Waking it on every scan ran its tick once per scan as well.
+            if changed and hasattr(self, 'watcher'):
                 self.watcher.wake.set()
             if self.signature_scan:
                 asked = wake.wait(self.signature_tick(idle))
@@ -577,17 +581,20 @@ class Hub:
                               if conn.get("status") == "online"]
         return min(times, default=None)
 
-    def snapshot(self, include_peers=True, include_notifications=True):
+    def snapshot(self, include_peers=True, include_notifications=True, views=True):
+        """views=False: only the connections and agents, for the watchers that tick every second
+        (the messages, events, handoffs and assistant state they skip were most of a snapshot's
+        cost, and the notice watcher alone took half a core reading them)."""
         with self.lock:
             entries = copy.deepcopy(list(self.connections.values()))
         if self.mesh:
-            messages, events, marks = self.mesh.views()
+            messages, events, marks = self.mesh.views() if views else ([], [], self.mesh.marks())
             if include_peers:
                 entries += self.mesh.entries()
         else:
             with self.db() as db:
-                messages = [dict(row) for row in db.execute("SELECT * FROM (SELECT * FROM messages ORDER BY id DESC LIMIT 60) ORDER BY id")]
-                events = [dict(row) for row in db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 35")]
+                messages = [dict(row) for row in db.execute("SELECT * FROM (SELECT * FROM messages ORDER BY id DESC LIMIT 60) ORDER BY id")] if views else []
+                events = [dict(row) for row in db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 35")] if views else []
                 marks = {row["agent_id"]: json.loads(row["value"]) for row in db.execute("SELECT * FROM marks")}
         self.attachments.decorate(messages)
         connections, agents = [], []
@@ -610,6 +617,8 @@ class Hub:
                 agents.append(agent)
         host_order = {connection['id']: index for index, connection in enumerate(connections)}
         agents.sort(key=lambda a: (host_order[a['connection_id']], bridge.window_order(a)))
+        if not views:
+            return {"connections": connections, "agents": agents}
         watch = self.watcher.state() if include_notifications and hasattr(self, "watcher") else {}
         # Project durable notices into the conversation without copying them into
         # replicated chat history or generating new messages on each poll.

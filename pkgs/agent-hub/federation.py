@@ -83,6 +83,7 @@ class Mesh:
         self.connected = set()  # peers with a long-poll in flight: quiet but known reachable
         self.signal, self.generation = threading.Condition(), 0
         self.holders, self.sent = {}, {}
+        self.marks_cache = None
         if hasattr(getattr(hub, 'live', None), 'listeners'):
             hub.live.listeners.append(self.notify)
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
@@ -241,15 +242,28 @@ class Mesh:
 
         def item(row):
             return {**json.loads(row['payload']), 'id': f"{row['origin']}:{row['seq']}", 'created': row['created']}
-        marks = {}
         with self.hub.db() as db:
             newest = lambda kind, n: db.execute(f"SELECT * FROM journal WHERE kind=?{where} ORDER BY clock DESC,origin DESC,seq DESC LIMIT {n}", (kind, *args)).fetchall()
             messages = [item(row) for row in reversed(newest('message', 60))]
             events = [item(row) for row in newest('event', 35)]
+        return messages, events, self.marks()
+
+    def marks(self):
+        """Every mark, folded. The journal only grows, so (count, newest clock) of its marks names
+        a fold: re-reading and parsing them all on each watcher tick was a tenth of a core."""
+        where = ' AND origin=?' if self.is_worker else ''
+        args = (self.node_id,) if self.is_worker else ()
+        with self.hub.db() as db:
+            version = tuple(db.execute(f"SELECT count(*), max(clock) FROM journal WHERE kind='mark'{where}", args).fetchone())
+            cached = self.marks_cache
+            if cached and cached[0] == version:
+                return copy.deepcopy(cached[1])
+            marks = {}
             for row in db.execute(f"SELECT * FROM journal WHERE kind='mark'{where} ORDER BY clock,origin,seq", args):
                 payload = json.loads(row['payload'])
                 marks.setdefault(payload['agent_id'], {}).update(payload['patch'])
-        return messages, events, marks
+        self.marks_cache = (version, marks)
+        return copy.deepcopy(marks)
 
     def authority(self):
         if self.is_worker:
@@ -327,10 +341,11 @@ class Mesh:
     def save_cache(self, node, value):
         with self.lock:
             if self.cache.get(node) == value:
-                return  # Polled every second; most polls change nothing.
+                return False  # Polled every second; most polls change nothing.
             self.cache[node] = copy.deepcopy(value)
         with self.hub.db() as db:
             db.execute('INSERT OR REPLACE INTO node_cache VALUES(?,?)', (node, json.dumps(value)))
+        return True
 
     def local_export(self):
         snapshot = self.hub.snapshot(include_peers=False)
@@ -342,6 +357,7 @@ class Mesh:
         if self.is_worker:
             raise BridgeError('Worker nodes cannot contact other hubs')
         with self.sync_locks[peer_id]:
+            ingested = False
             try:
                 if self.peers[peer_id].get('role') == 'worker':
                     value = self.read_request(peer_id, 'worker/snapshot', {**({'refresh': True} if refresh else {}), **({'wait': wait} if wait else {})} or None)
@@ -355,17 +371,22 @@ class Mesh:
                         if value.get('node_id') != peer_id:
                             raise BridgeError('Peer identity mismatch')
                         self.ingest(value['events'])
+                        ingested = ingested or bool(value['events'])
                         if len(value['events']) < 200:
                             break
-                self.save_cache(peer_id, value['snapshot'])
+                changed = self.save_cache(peer_id, value['snapshot']) or ingested
                 with self.lock:
+                    changed = changed or peer_id in self.peer_errors or (wait and peer_id not in self.connected)
                     self.last_seen[peer_id] = time.time()
                     self.peer_errors.pop(peer_id, None)
                     if wait:
                         self.connected.add(peer_id)
-                self.hub.live.wake()
-                if hasattr(self.hub, 'watcher'):
-                    self.hub.watcher.wake.set()
+                # A sync that brought nothing new wakes no one: the peer is polled every second,
+                # and each wake re-ran the notice watcher's tick and the live feed's read.
+                if changed:
+                    self.hub.live.wake()
+                    if hasattr(self.hub, 'watcher'):
+                        self.hub.watcher.wake.set()
             except BridgeError as exc:
                 with self.lock:
                     self.peer_errors[peer_id] = str(exc)

@@ -17,6 +17,7 @@ class NotificationNoiseTests(unittest.TestCase):
         fixtures.WatchTests.setUp(self)
         with self.hub.db() as db:
             db.execute('DELETE FROM watch_observations')
+        self.watch.observations = None  # (the watcher keeps its own copy of the table)
 
     def completed(self, turn='turn-a', message='answer-a', agent_id=None):
         agent = self.snapshot['agents'][0]

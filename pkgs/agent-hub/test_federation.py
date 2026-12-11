@@ -82,6 +82,21 @@ class FederationTests(unittest.TestCase):
         self.assertEqual(self.a.snapshot()['messages'], self.b.snapshot()['messages'])
         self.assertTrue(next(a for a in self.b.snapshot()['agents'] if a['id'] == target['id'])['mark']['focused'])
 
+    def test_a_sync_that_brings_nothing_wakes_no_one(self):
+        self.make_directional()
+        for _ in range(3):  # (settle: the worker's first scans may still be landing)
+            self.a.mesh.sync('b')
+            time.sleep(.1)
+        with patch.object(self.a.live, 'wake') as live:
+            self.a.watcher.wake.clear()
+            self.a.mesh.sync('b')
+            self.assertFalse(self.a.watcher.wake.is_set())
+            live.assert_not_called()
+        with self.a.mesh.lock:
+            self.a.mesh.cache.pop('b')  # (what the worker sends now differs from what was saved)
+        self.a.mesh.sync('b')
+        self.assertTrue(self.a.watcher.wake.is_set())
+
     def test_peer_auth_is_separate_from_browser_csrf(self):
         for headers in ({'X-Hub-Token': self.a.csrf}, {'X-Hub-Peer': 'b', 'Authorization': 'Bearer wrong'},
                         {'X-Hub-Peer': 'b', 'Authorization': 'Bearer ' + 'test-secret-' * 5, 'Origin': self.urls['a']}):

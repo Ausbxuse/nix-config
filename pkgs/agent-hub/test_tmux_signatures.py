@@ -30,9 +30,10 @@ class SignatureScanTest(unittest.TestCase):
                 hub.connections.clear()  # (its own poller of the default server then ends)
             hub.signature_scan = True
             panes = self.tmux("list-panes", "-a", "-F", "#{pane_id}").split()
-            self.calls, self.lists, real_run = [], [], bridge.run
+            self.calls, self.lists, self.scans, real_run = [], [], [], bridge.run
 
             def list_agents(config):
+                self.scans.append(time.monotonic())
                 live = self.tmux("list-panes", "-a", "-F", "#{pane_id}").split()
                 return [{"id": f"sig:{pane}", "pane": pane, "title": pane, "state": "idle", "cwd": "/"} for pane in live]
 
@@ -58,6 +59,28 @@ class SignatureScanTest(unittest.TestCase):
 
     def agent(self, hub, pane):
         return next(a for a in hub.connections["sig"]["agents"] if a["pane"] == pane)
+
+    def test_idle_notice_watcher_ticks_once_a_second_not_once_a_scan(self):
+        # Scans every 0.1 s (someone is looking); nothing changes. The notice watcher used to
+        # wake on every scan and read a full snapshot each time (half a core on timy).
+        def body(hub, panes):
+            hub.signature_scan, hub.poll_interval = False, .1
+            hub.looked_at = time.monotonic() + 1000
+            hub.watcher.started -= 60
+            reads, real = [], hub.snapshot
+            def snapshot(*args, **kw):
+                reads.append(kw.get("views", True))
+                return real(*args, **kw)
+            with patch.object(hub, "snapshot", side_effect=snapshot):
+                hub.watcher.start()
+                time.sleep(1.5)
+                scans = len(self.scans)
+                reads.clear()
+                time.sleep(2)
+            self.assertGreaterEqual(len(self.scans) - scans, 10)  # (the scans did run)
+            self.assertLessEqual(len(reads), 4, reads)
+            self.assertNotIn(True, reads)  # only connections and agents, not the whole view
+        self.run_hub(body)
 
     def test_quiet_panes_are_not_captured_and_list_panes_once_a_tick(self):
         def body(hub, panes):

@@ -274,7 +274,7 @@ class Assistant:
                     raise BridgeError('The saved request must use your current words exactly.')
                 origin = {**source, 'quote': quote, 'created': now}
                 aid = change.get('agent_id', '')
-                if not isinstance(aid, str) or (aid and aid not in {a['id'] for a in (agents if agents is not None else self.hub.snapshot(include_notifications=False)['agents'])}):
+                if not isinstance(aid, str) or (aid and aid not in {a['id'] for a in (agents if agents is not None else self.hub.snapshot(include_notifications=False, views=False)['agents'])}):
                     raise BridgeError('Choose a current agent or leave the request unassigned.')
                 if kind == 'remember':
                     if change.get('kind') not in ('priority', 'watch') or not text.strip():
@@ -572,7 +572,7 @@ class Assistant:
                 raise BridgeError('Invalid handoff summary.')
             fresh = self.hub.preview(agent['id'], history=True)
             fresh_messages = {m['id']: m for m in fresh.get('messages', []) if visible(m)}
-            current = next((a for a in self.hub.snapshot(include_notifications=False)['agents'] if a['id'] == agent['id']), None)
+            current = next((a for a in self.hub.snapshot(include_notifications=False, views=False)['agents'] if a['id'] == agent['id']), None)
             user_changed = last_user >= 0 and [m['id'] for m in fresh_messages.values() if m['role'] == 'user'][-1:] != [messages[last_user]['id']]
             reply_changed = [m['id'] for m in fresh_messages.values() if m['role'] == 'assistant' and m.get('phase') not in ('analysis', 'commentary')][-1:] != [replies[-1]['id']]
             if (not self.eligible() or not settled(current) or current.get('changed_at') != agent.get('changed_at') or
@@ -623,7 +623,7 @@ class Assistant:
     def tick(self, background=False):
         if not self.eligible():
             return
-        agents = self.hub.snapshot(include_notifications=False)['agents']
+        agents = self.hub.snapshot(include_notifications=False, views=False)['agents']
         if self.clock() - self.last_track > 6:
             self.track(agents)
             self.last_track = self.clock()

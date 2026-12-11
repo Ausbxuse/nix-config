@@ -122,6 +122,7 @@ class Watcher:
         self.error = ""
         self.push_error = ""
         self.started = clock()
+        self.observations = None
         self.thread = None
         self.push_thread = None
         self.wake = threading.Event()
@@ -328,7 +329,7 @@ class Watcher:
                and json.loads(row['target']).get('version') == version]
         if not ids:
             # Speech can finish before the next watch tick emits this handoff.
-            current = self.hub.handoffs.snapshot(self.hub.snapshot(include_notifications=False)['agents'])['items']
+            current = self.hub.handoffs.snapshot(self.hub.snapshot(include_notifications=False, views=False)['agents'])['items']
             if not any(item['id'] == identity and item['version'] == version and item['agent_id'] == agent_id for item in current):
                 raise bridge.BridgeError('This handoff is no longer current')
         now, field = self.clock(), 'seen_at' if value['mode'] == 'seen' else 'heard_at'
@@ -379,9 +380,11 @@ class Watcher:
         # Give initial connections time to report instead of calling startup an outage.
         if now - self.started < 9:
             return
-        snapshot = snapshot or self.hub.snapshot(include_notifications=False)
-        with self.hub.db() as db:
-            old = {row["id"]: json.loads(row["value"]) for row in db.execute("SELECT * FROM watch_observations")}
+        snapshot = snapshot or self.hub.snapshot(include_notifications=False, views=False)
+        if self.observations is None:  # (only this watcher writes them; read once, then kept)
+            with self.hub.db() as db:
+                self.observations = {row["id"]: json.loads(row["value"]) for row in db.execute("SELECT * FROM watch_observations")}
+        old = self.observations
         observed = {}
         for connection in snapshot["connections"]:
             if connection["status"] == "connecting":
@@ -401,6 +404,7 @@ class Watcher:
                 current["status"] = status
             observed[key] = current
         online = {c["id"] for c in snapshot["connections"] if c["status"] == "online"}
+        scopes = {agent_scope(agent['id']) for agent in snapshot['agents']}
         for agent in snapshot["agents"]:
             key = "agent:" + agent["id"]
             if agent["connection_id"] not in online:
@@ -460,7 +464,7 @@ class Watcher:
                 prior = dict(prior)
                 if prior.get("connection_id") in online:
                     prior.setdefault('missing_since', now)
-                    replacement = any(agent_scope(agent['id']) == agent_scope(key[6:]) for agent in snapshot['agents'])
+                    replacement = agent_scope(key[6:]) in scopes
                     if not prior.get("missing") and not replacement and now - prior['missing_since'] >= MISSING_AGENT_DELAY and prior.get('status') in ('running', 'waiting', 'blocked'):
                         self.emit(f'{key}:missing:{prior.get("sequence", 0)}', "exited", f'{prior.get("title", "Agent")} on {prior.get("host", "host")} is no longer visible', "The hub cannot find its tmux pane. Previous updates remain in the Updates inbox.", key[6:],
                                   {'agents': [{'name': prior.get('display_title') or prior.get('title', 'Agent'), 'host': prior.get('host', '')}]})
@@ -483,6 +487,8 @@ class Watcher:
                 db.execute('DELETE FROM handoff_attention WHERE COALESCE(heard_at,seen_at)<?', (now - 30 * 86400,))
                 db.execute('DELETE FROM push_batches WHERE id NOT IN (SELECT push_batch FROM notifications WHERE push_batch != \'\')')
                 db.execute('DELETE FROM notification_events WHERE notice_id NOT IN (SELECT id FROM notifications)')
+        # The table never loses a row (INSERT OR REPLACE), so neither does the copy.
+        self.observations = {**old, **observed}
         self.checked, self.error = now, ""
 
     def relay_call(self, path, body):
@@ -529,7 +535,7 @@ class Watcher:
         """Revalidate outside the outbox transaction: previews can write archives."""
         if not hasattr(self.hub, 'snapshot'):
             return {row['id'] for row in rows}, []
-        snapshot = self.hub.snapshot(include_notifications=False)
+        snapshot = self.hub.snapshot(include_notifications=False, views=False)
         agents = {agent['id']:agent for agent in snapshot['agents']}
         connections = {connection['id']: connection for connection in snapshot.get('connections', [])}
         allowed, superseded, checked = set(), [], {}
