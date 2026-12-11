@@ -162,6 +162,13 @@ class Watcher:
                 db.execute("ALTER TABLE notifications ADD COLUMN duplicate_of TEXT NOT NULL DEFAULT ''")
             db.execute("CREATE INDEX IF NOT EXISTS notification_handoff ON notifications(agent_id,json_extract(target,'$.handoff_id'))")
             db.execute('CREATE INDEX IF NOT EXISTS notification_event_notice ON notification_events(notice_id)')
+            # state() runs on every live-feed state read: without these each of its counts and
+            # its newest-first pages scanned the whole table (27 MB read per state read on timy).
+            db.execute('CREATE INDEX IF NOT EXISTS notification_inbox ON notifications(duplicate_of,handled_at,created)')
+            db.execute('CREATE INDEX IF NOT EXISTS notification_unread ON notifications(duplicate_of,read_at)')
+            db.execute('CREATE INDEX IF NOT EXISTS notification_push ON notifications(push_state)')
+            db.execute('CREATE INDEX IF NOT EXISTS notification_created ON notifications(created)')
+            db.execute("CREATE INDEX IF NOT EXISTS notification_quiet ON notifications(json_extract(target,'$.quiet'),duplicate_of)")
             # Do not deliver output-only alerts left in the outbox by older builds.
             # Keep their history and read/handled state intact.
             db.execute("UPDATE notifications SET push_state='suppressed' WHERE kind IN ('progress','quiet') AND push_state='pending'")

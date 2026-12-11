@@ -339,13 +339,17 @@ class Mesh:
                 base = None
 
     def save_cache(self, node, value):
+        """Whether anyone needs to look again: a change beyond the liveness timestamps
+        (last_seen, observed_at) and usage meters that tick on every worker scan. Those still
+        save, but waking the live feed for them re-read its whole state on each sync."""
         with self.lock:
-            if self.cache.get(node) == value:
+            old = self.cache.get(node)
+            if old == value:
                 return False  # Polled every second; most polls change nothing.
             self.cache[node] = copy.deepcopy(value)
         with self.hub.db() as db:
             db.execute('INSERT OR REPLACE INTO node_cache VALUES(?,?)', (node, json.dumps(value)))
-        return True
+        return old is None or self.fingerprint(old) != self.fingerprint(value)
 
     def local_export(self):
         snapshot = self.hub.snapshot(include_peers=False)

@@ -90,6 +90,12 @@ class FederationTests(unittest.TestCase):
         with patch.object(self.a.live, 'wake') as live:
             self.a.watcher.wake.clear()
             self.a.mesh.sync('b')
+            # A quiet worker scan moves only the liveness timestamps: still nothing to read.
+            with self.b.lock:
+                self.b.connections['b']['last_seen'] += 1
+                for agent in self.b.connections['b']['agents']:
+                    agent['observed_at'] = agent.get('observed_at', 0) + 1
+            self.a.mesh.sync('b')
             self.assertFalse(self.a.watcher.wake.is_set())
             live.assert_not_called()
         with self.a.mesh.lock:
