@@ -96,15 +96,87 @@ class LiveFeedTests(unittest.TestCase):
             self.assertIn('terminal', raw[0]['packet']['value'])
             self.assertNotIn('terminal', reader[0]['packet']['value'])
 
-    def test_timestamp_ticks_are_coalesced_but_heartbeat_refreshes_freshness(self):
-        self.feed.heartbeat = .01
-        self.feed.publish(('state',), {'agents':[], 'server_time':1})
+    def test_liveness_ticks_and_ticking_timers_send_no_frame(self):
+        agent = {'id': 'a', 'state': 'running', 'activity_elapsed': 84, 'observed_at': 1,
+                 'shell': {'command': 'make', 'since': 1796946935}, 'preview': 'Working (1m 24s · esc to interrupt)'}
+        self.feed.publish(('state',), {'connections': [{'id': 'timy', 'status': 'online', 'last_seen': 1}], 'agents': [agent],
+                                       'watch': {'checked_at': 1}, 'server_time': 1})
         sequence = self.feed.sequence
-        self.feed.publish(('state',), {'agents':[], 'server_time':2})
+        for tick in range(2, 6):
+            ticked = {**agent, 'activity_elapsed': 84 + tick, 'observed_at': tick, 'shell': {'command': 'make', 'since': 1796946935 + tick % 2},
+                      'preview': f'Working (1m {24 + tick}s · esc to interrupt)'}
+            self.feed.publish(('state',), {'connections': [{'id': 'timy', 'status': 'online', 'last_seen': tick}], 'agents': [ticked],
+                                           'watch': {'checked_at': tick}, 'server_time': tick})
         self.assertEqual(self.feed.sequence, sequence)
-        time.sleep(.02)
-        self.feed.publish(('state',), {'agents':[], 'server_time':3})
+        self.feed.publish(('state',), {'connections': [{'id': 'timy', 'status': 'offline', 'last_seen': 9}], 'agents': [agent],
+                                       'watch': {'checked_at': 9}, 'server_time': 9})
         self.assertEqual(self.feed.sequence, sequence+1)
+
+    def test_ping_names_the_topics_still_current(self):
+        self.feed.publish(('state',), {'agents': []})
+        self.feed.publish(('preview', 'a', True), {'error': 'gone'}, error=True)
+        stream = self.feed.stream({('state',), ('preview', 'a', True)}, self.feed.epoch + ':' + str(self.feed.sequence))
+        ping = next(stream)
+        self.assertEqual(ping, {'event': 'ping', 'data': {'fresh': [['state']]}})
+
+    def test_peer_last_seen_ticking_every_second_causes_no_rebuild_or_push(self):
+        # A peer hub bumping its connection's last_seen each second (3d2ba01) while nothing else
+        # changes: after the first read, no snapshot is rebuilt and no frame is pushed.
+        stop, builds = threading.Event(), []
+        def snapshot():
+            builds.append(time.monotonic())
+            return {'connections': [{'id': 'timy', 'status': 'online', 'last_seen': time.time()}], 'agents': [], 'server_time': time.time()}
+        feed = LiveFeed(snapshot, lambda *_: {}, stop, deadline=lambda: time.time() + 15)
+        try:
+            with feed.subscribe() as topics:
+                deadline = time.monotonic() + 2
+                while not builds and time.monotonic() < deadline:
+                    time.sleep(.01)
+                time.sleep(.1)
+                sequence, first = feed.sequence, len(builds)
+                self.assertEqual((sequence, first), (1, 1))
+                time.sleep(3.2)  # three of the peer's ticks
+                self.assertEqual(len(builds), first)
+                self.assertEqual(feed.sequence, sequence)
+        finally:
+            stop.set();feed.close()
+            feed.thread.join(2)
+
+    def test_offline_transition_still_propagates_at_the_staleness_deadline(self):
+        stop, start = threading.Event(), time.time()
+        stale = start + 1.2  # the connection's last_seen + the staleness limit
+        snapshot = lambda: {'connections': [{'id': 'timy', 'status': 'online' if time.time() < stale else 'offline'}]}
+        feed = LiveFeed(snapshot, lambda *_: {}, stop, deadline=lambda: stale if time.time() < stale else None)
+        try:
+            with feed.subscribe():
+                end = time.monotonic() + 4
+                while time.monotonic() < end and (feed.latest.get(('state',)) or {}).get('value', {}).get('connections', [{}])[0].get('status') != 'offline':
+                    time.sleep(.05)
+                self.assertEqual(feed.latest[('state',)]['value']['connections'][0]['status'], 'offline')
+                self.assertLess(time.time() - stale, 1.5)
+                self.assertEqual(feed.reads[('state',)], 2)
+        finally:
+            stop.set();feed.close()
+            feed.thread.join(2)
+
+    def test_federation_fingerprint_ignores_liveness_and_timers(self):
+        from federation import Mesh
+        one = {'connections': [{'id': 'razy', 'status': 'online', 'last_seen': 1}],
+               'agents': [{'id': 'a', 'activity_elapsed': 3, 'observed_at': 1, 'activity_fingerprint': 'x', 'shell': {'command': 'make', 'since': 10}}]}
+        two = {'connections': [{'id': 'razy', 'status': 'online', 'last_seen': 2}],
+               'agents': [{'id': 'a', 'activity_elapsed': 4, 'observed_at': 2, 'activity_fingerprint': 'x', 'shell': {'command': 'make', 'since': 11}}]}
+        self.assertEqual(Mesh.fingerprint(None, one), Mesh.fingerprint(None, two))
+        two['agents'][0]['activity_fingerprint'] = 'y'
+        self.assertNotEqual(Mesh.fingerprint(None, one), Mesh.fingerprint(None, two))
+
+    def test_activity_fingerprint_ignores_ticking_timers(self):
+        import bridge
+        pane = {'runtime': 'claude', 'state': 'running', 'summary': 'Working', 'live': True}
+        one = bridge.observation(pane, '● Probing boards… 4m 18s · ↓ 98.7k tokens\n  1m 25s\n')
+        two = bridge.observation(pane, '● Probing boards… 4m 20s · ↓ 98.7k tokens\n  1m 27s\n')
+        three = bridge.observation(pane, '● Probing boards… 4m 20s · ↓ 99.1k tokens\n  1m 27s\n')
+        self.assertEqual(one['activity_fingerprint'], two['activity_fingerprint'])
+        self.assertNotEqual(two['activity_fingerprint'], three['activity_fingerprint'])
 
     def test_http_stream_initial_and_reconnect_deliver_real_events(self):
         self.feed.publish(('state',), {'agents': [{'id':'a','state':'running','preview':'x'*2000}]})

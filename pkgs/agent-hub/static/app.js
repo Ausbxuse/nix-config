@@ -21,7 +21,7 @@ const stopAgent=document.createElement('button');stopAgent.id='stop-agent';stopA
 stopAgent.setAttribute('aria-label','Interrupt agent');stopAgent.title='Interrupt agent';
 stopAgent.innerHTML='<svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg>';
 $('send-agent').before(stopAgent);
-const interaction = { outbox: [], receipts: new Map(), queues: new Map(), observations: new Map(), sending: null, job: null, jobPolling: false, jobError: false, lastState: 0, lastJob: 0, busySince: 0 };
+const interaction = { outbox: [], receipts: new Map(), queues: new Map(), observations: new Map(), sending: null, job: null, jobPolling: false, jobError: false, lastState: 0, alive: 0, lastJob: 0, busySince: 0 };
 const nowSeconds = () => Date.now() / 1000;
 const requestId = () => `web-${Date.now().toString(36)}-${Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(36)).join("")}`;
 const terminalView=HubTerminal.mount($('terminal'),{back:()=>setOutputMode('reader'),copy:async text=>{try{await navigator.clipboard.writeText(text);return true;}catch{toast('Could not copy terminal output.',true);return false;}}});
@@ -377,7 +377,7 @@ function renderChat(forceScroll = false) {
   $("send-supervisor").disabled = busy || !supervisor.available;
   $("supervisor-status").textContent = !supervisor.available ? `ARIA unavailable${supervisor.owner ? ` on ${supervisor.owner}` : ""}` : busy ? "Thinking…" : supervisor.scope === "local" ? `This host only · ${supervisor.owner}` : supervisor.owner ? `Ready on ${supervisor.owner}` : "All connections";
   $("supervisor-dot").className = `dot ${!supervisor.available ? "red" : busy ? "amber" : "green"}`;
-  $("supervisor-dot").classList.toggle("activity-pulse", busy && supervisor.available && nowSeconds() - interaction.lastState < 12);
+  $("supervisor-dot").classList.toggle("activity-pulse", busy && supervisor.available && liveConnected());
   $("provider").textContent = state.snapshot.supervisor.provider;
   $("provider").title = [state.snapshot.supervisor.model || state.snapshot.supervisor.provider, state.snapshot.supervisor.reasoning_effort].filter(Boolean).join(" · ");
   const context = agentById(state.context);
@@ -451,7 +451,7 @@ function renderUsage() {
 function renderPushStatus() {
   if(!state.snapshot?.watch)return;
   const watch=state.snapshot.watch;
-  const push=HubPush.status(state.snapshot,{connected:nowSeconds()-interaction.lastState<12,elapsed:Math.max(0,nowSeconds()-interaction.lastState)});
+  const push=HubPush.status(state.snapshot,{connected:liveConnected(),elapsed:Math.max(0,nowSeconds()-interaction.lastState)});
   $('notification-help').textContent=push.help;
   $('push-status-label').textContent=push.label;
   $('push-status-label').dataset.status=push.state;
@@ -601,7 +601,7 @@ function renderAgentConversation() {
 function renderActivity() {
   if (!state.snapshot) return;
   renderPushStatus();
-  const now = nowSeconds(), connected = now - interaction.lastState < 12, supervisor = state.snapshot.supervisor;
+  const now = nowSeconds(), connected = liveConnected(), supervisor = state.snapshot.supervisor;
   const sending = interaction.sending?.status === "sending" && !interaction.sending.confirmed ? interaction.sending : null;
   const job = interaction.job?.status === "running" || state.pendingJob ? interaction.job : null;
   const supervisorActivity = HubActivity.supervisor({ sending, job, busy: supervisor.busy || Boolean(state.pendingJob), connected,
@@ -614,7 +614,8 @@ function renderActivity() {
   if (state.view !== "agent") {window.HubFocus?.decorate();return;}
   const agent = agentById(state.selected), observation = interaction.observations.get(state.selected);
   const connection = state.snapshot.connections.find((entry) => entry.id === agent?.connection_id);
-  const freshHost = connection && state.snapshot.server_time - connection.last_seen + now - interaction.lastState < 30;
+  // The hub marks a stale host offline itself (and pushes that); unchanged state sends no frames.
+  const freshHost = connection?.status === "online";
   nativeApprovals.setConnected(Boolean(connected && freshHost && !observation?.previewError));
   const activity = HubActivity.agent({ agent, receipt: interaction.receipts.get(state.selected), observation,
     connected: connected && freshHost && !observation?.previewError, now });
@@ -622,6 +623,8 @@ function renderActivity() {
   if (["offline", "quiet", "attention"].includes(activity.kind)) $("detail-state").textContent = activity.title;
   window.HubFocus?.decorate();
 }
+// A state frame or the live stream's ping (unchanged state sends no frames) in the last 12 s.
+function liveConnected(){return nowSeconds()-Math.max(interaction.lastState,interaction.alive)<12;}
 function receiveSnapshot(snapshot) {
   if(state.snapshot?.server_time>snapshot.server_time)return;
   const previous=state.snapshot;
@@ -658,7 +661,7 @@ async function poll(force = false) {
       $("server-error").textContent = `Connection to the hub interrupted. ${error.message}`;
       $("server-error").hidden = false;
       $("sync-state").innerHTML = '<span class="dot red"></span> Disconnected';
-      interaction.lastState = 0;
+      interaction.lastState = 0; interaction.alive = 0;
       renderActivity();
       window.HubStartup?.waiting('Couldn’t reach the hub. Retrying…');
       return false;
@@ -1372,6 +1375,7 @@ const liveClient=window.HubLive?new (window.BroadcastChannel?HubLive.Tabs:HubLiv
   query:()=>({active:needsLiveUpdates() && Boolean(state.snapshot),agentId:state.view==='agent'?state.selected:'',history:detail.history,terminal:detail.mode==='raw'}),
   onState:value=>{if(!state.refreshing)receiveSnapshot(value);},
   onPreview:(id,history,value,terminal)=>{if(!state.refreshing&&history===detail.history&&terminal===(detail.mode==='raw'))receivePreview(id,value);},
+  onAlive:()=>{interaction.alive=nowSeconds();},
   onError:(topic,error)=>{if(!state.refreshing && topic[0]==='preview' && topic[1]===state.selected && Boolean(topic[3])===(detail.mode==='raw')){$('preview-error').textContent=error;$('preview-error').hidden=false;const observation=interaction.observations.get(state.selected);if(observation)observation.previewError=true;nativeApprovals.setConnected(false);}}
 }):null;
 poll();

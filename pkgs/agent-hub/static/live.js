@@ -4,8 +4,8 @@
   const topics=query=>[['state'],...(query.previews || (query.agentId?[subscription(query)]:[])).map(item=>['preview',...item])];
   const fresh=(seen,query,now)=>topics(query).every(topic=>{const at=seen.get(JSON.stringify(topic));return at!==undefined && now-at<12000;});
   class Client {
-    constructor({query,onState,onPreview,onError,EventSource=root.EventSource,now=()=>Date.now()}){
-      Object.assign(this,{query,onState,onPreview,onError,EventSource,now});
+    constructor({query,onState,onPreview,onError,onAlive,EventSource=root.EventSource,now=()=>Date.now()}){
+      Object.assign(this,{query,onState,onPreview,onError,onAlive,EventSource,now});
       this.source=null;this.key='';this.connected=false;this.started=0;this.bases=new Map();this.seen=new Map();
     }
     healthyFor(query){return this.connected && fresh(this.seen,query,this.now());}
@@ -47,7 +47,16 @@
       };
       source.addEventListener('reset',event=>receive(event,true));
       source.addEventListener('update',event=>receive(event,false));
-      source.addEventListener('ping',()=>{});
+      // The hub reads on events and sends nothing while nothing changed: a ping (every 5 s) names
+      // the topics whose last frame is still current. A bare ping proves only the socket.
+      source.addEventListener('ping',event=>{
+        if(this.source!==source)return;
+        let fresh=[];
+        try{fresh=JSON.parse(event.data || '{}').fresh || [];}catch{fresh=[];}
+        const now=this.now(),scopes=fresh.map(topic=>JSON.stringify(topic)).filter(scope=>this.seen.has(scope));
+        for(const scope of scopes)this.seen.set(scope,now);
+        if(scopes.length)this.onAlive?.(scopes);
+      });
     }
   }
 
@@ -58,7 +67,8 @@
       this.client=new Client({...options,query:()=>this.union(),
         onState:value=>{options.onState(value);this.channel?.postMessage({type:'state',from:this.id,value});},
         onPreview:(id,history,value,terminal)=>{options.onPreview(id,history,value,terminal);this.channel?.postMessage({type:'preview',from:this.id,id,history,value,terminal});},
-        onError:(topic,error)=>{options.onError?.(topic,error);this.channel?.postMessage({type:'error',from:this.id,topic,error});}
+        onError:(topic,error)=>{options.onError?.(topic,error);this.channel?.postMessage({type:'error',from:this.id,topic,error});},
+        onAlive:scopes=>{if(scopes.includes('["state"]'))options.onAlive?.();this.channel?.postMessage({type:'alive',from:this.id,scopes});}
       });
       if(this.channel){
         this.channel.onmessage=event=>this.receive(event.data);
@@ -110,6 +120,12 @@
       }
       if(message.from!==this.leader || this.leader===this.id || !this.options.query().active)return;
       if(message.type==='error'){this.seen.delete(JSON.stringify(message.topic));this.options.onError?.(message.topic,message.error);return;}
+      if(message.type==='alive'){
+        const now=this.now(),scopes=(message.scopes || []).filter(scope=>this.seen.has(scope));
+        for(const scope of scopes)this.seen.set(scope,now);
+        if(scopes.includes('["state"]'))this.options.onAlive?.();
+        return;
+      }
       const topic=message.type==='state'?['state']:message.type==='preview'?['preview',message.id,Boolean(message.history),...(message.terminal?[true]:[])]:null;
       if(!topic)return;
       this.seen.set(JSON.stringify(topic),this.now());

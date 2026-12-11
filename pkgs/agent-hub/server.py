@@ -126,7 +126,7 @@ class Hub:
         self.terminal_themes = SharedReads(ttl=15)
         # Not through preview()'s shared read: the feed reads each topic once at a time already,
         # and that cache's size check (an encode) and two copies were an eighth of the hub's time.
-        self.live = LiveFeed(self.snapshot, self._preview, self.stop)
+        self.live = LiveFeed(self.snapshot, self._preview, self.stop, deadline=self.stale_deadline)
         self.speech = LocalSpeech((node_config or {}).get('voice_remote', ''))
         self.speech.vocabulary = lambda: speech_names(self.snapshot(include_notifications=False).get('agents', []), self.mesh)
         self.csrf = secrets.token_urlsafe(32)
@@ -560,6 +560,22 @@ class Hub:
         for entry in self.mesh.entries() if self.mesh else []:
             agents += compact(entry["config"], entry["status"], entry["last_seen"], entry["agents"])
         return {"agents": agents}
+
+    def stale_deadline(self):
+        """When (wall time) the next online connection goes stale in snapshot(): the live feed reads
+        the state then, so an offline transition still shows without a read every few seconds."""
+        limit = max(15, self.poll_interval * 5)
+        with self.lock:
+            times = [entry["last_seen"] + limit for entry in self.connections.values() if entry["status"] == "online"]
+        if self.mesh and not self.mesh.is_worker:
+            with self.mesh.lock:
+                for node in self.mesh.peers:
+                    if node in self.mesh.peer_errors or node in self.mesh.connected:
+                        continue
+                    times.append(self.mesh.last_seen.get(node, 0) + 15)
+                    times += [conn.get("last_seen", 0) + limit for conn in self.mesh.cache.get(node, {}).get("connections", [])
+                              if conn.get("status") == "online"]
+        return min(times, default=None)
 
     def snapshot(self, include_peers=True, include_notifications=True):
         with self.lock:

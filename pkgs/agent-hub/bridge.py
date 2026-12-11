@@ -11,6 +11,8 @@ import time
 import uuid
 from pathlib import Path
 
+from live import steady
+
 SEP = "\x1f"
 FIELDS = {
     "session": "session_name", "window": "window_id", "window_name": "window_name",
@@ -658,7 +660,8 @@ def observation(pane, output):
             "activity_elapsed": elapsed, "activity_confirmed": bool(active),
             "completion_confirmed": completed,
             "capacity_error": state == "blocked" and capacity_error(pane, output),
-            "activity_fingerprint": fingerprint(content), "observed_at": time.time()}
+            # (its ticking timers masked: "1m 25s" -> "1m 26s" is no new activity)
+            "activity_fingerprint": fingerprint(steady(content)), "observed_at": time.time()}
 
 
 def fingerprint(text):

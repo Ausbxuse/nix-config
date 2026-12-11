@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import copy
 import hashlib
 import json
+import re
 import secrets
 import threading
 import time
@@ -61,25 +62,44 @@ class SharedReads:
         return copy.deepcopy(pending.result())
 
 
+# Counters a running agent's terminal redraws every second ("(1m 25s · esc to interrupt)",
+# "4m 18s · ↓ 98.7k tokens"): a duration ticking is not news. (10 December: one running Claude
+# re-read, hashed and pushed its 200 KB history preview every second, 15-30% of a core on razy.)
+TICKING = re.compile(r'\b\d+(?:\.\d+)?[hms](?:\s+\d+(?:\.\d+)?[hms])*\b')
+# Observation and liveness timestamps, and counters derived from the clock.
+VOLATILE = frozenset(('server_time', 'last_seen', 'observed_at', 'checked_at', 'activity_elapsed'))
+
+
+def steady(text):
+    """Text with its ticking durations masked."""
+    return TICKING.sub('#', text) if isinstance(text, str) else text
+
+
 def meaningful(value):
-    """Observation timestamps are refreshed periodically without a frame every tick."""
+    """A value as change detection sees it: without the liveness timestamps a quiet tick bumps,
+    the clock-derived counters, a running shell's `since` (whole-second ps times jitter it by one)
+    or ticking durations in text. A real change (a state, an error, new output) still shows."""
     if isinstance(value, dict):
-        return {key: meaningful(item) for key, item in value.items() if key not in ('server_time', 'last_seen', 'observed_at')}
+        return {key: meaningful(item) for key, item in value.items()
+                if key not in VOLATILE and not (key == 'since' and 'command' in value)}
     if isinstance(value, list):
         return [meaningful(item) for item in value]
-    return value
+    return steady(value)
 
 
 class LiveFeed:
-    def __init__(self, snapshot, preview, stop, heartbeat=5, replay_bytes=4*1024*1024):
+    def __init__(self, snapshot, preview, stop, replay_bytes=4*1024*1024, idle=60, deadline=None):
         self.snapshot, self.preview, self.stop = snapshot, preview, stop
-        self.heartbeat, self.replay_bytes = heartbeat, replay_bytes
+        self.replay_bytes = replay_bytes
+        # Reads are event-driven: a scan, a sync or an action wakes the topics it changed. A
+        # topic whose read changed nothing waits for the next wake, an `idle` safety read, or
+        # (the state) `deadline()`: the wall time a connection goes stale, so offline still shows.
+        self.idle, self.deadline = idle, deadline
+        self.reads = Counter()
         self.condition, self.dirty = threading.Condition(), threading.Event()
         self.refs, self.latest, self.pending = Counter(), {}, {}
-        # Each topic's own poll: every second while it changes, backing off to the heartbeat
-        # while it doesn't. A wake (an action, an event, a scan that saw a change) reads at
-        # once: everything, or the state and the changed agents' previews; never more than
-        # once a second per topic.
+        # A wake (an action, an event, a scan that saw a change) reads at once: everything, or
+        # the state and the changed agents' previews; never more than once a second per topic.
         self.backoff, self.urgent, self.recheck, self.started = {}, False, set(), {}
         self.events, self.bytes, self.sequence = deque(), 0, 0
         self.epoch, self.thread = secrets.token_hex(8), None
@@ -110,6 +130,7 @@ class LiveFeed:
 
     def refresh(self, topic):
         changed = True
+        self.reads[topic] += 1
         try:
             value = self.snapshot() if topic == ('state',) else self.preview(*topic[1:])
             changed = self.publish(topic, value)
@@ -120,15 +141,27 @@ class LiveFeed:
 
     def reschedule(self, topic, changed):
         with self.condition:
-            interval = 1 if changed else min(self.backoff.get(topic, (1, 0))[0] * 2, self.heartbeat)
+            interval = self.next_read(topic)
             # A wake that came while this read was in flight may have missed its change: read again now.
             again = topic in self.recheck
             self.recheck.discard(topic)
             # Never more than one read a second per topic, however often it's woken.
             due = self.started.get(topic, 0) + 1 if again else time.monotonic() + interval
+            # (`changed` no longer polls: whatever changed it wakes it again.)
             self.backoff[topic] = (1 if again else interval, due)
-        if again:
-            self.dirty.set()
+        self.dirty.set()  # (the loop sleeps until the earliest due: this read's is new)
+
+    def next_read(self, topic):
+        """Seconds until the safety read of a topic nobody woke."""
+        interval = self.idle
+        if topic == ('state',) and self.deadline:
+            try:
+                when = self.deadline()
+            except Exception:
+                when = None
+            if when is not None:
+                interval = min(interval, max(when - time.time(), 0) + .05)
+        return max(interval, 1)
 
     def publish(self, topic, value, error=False):
         now = time.monotonic()
@@ -136,7 +169,7 @@ class LiveFeed:
         with self.condition:
             old = self.latest.get(topic)
             same = bool(old and old['fingerprint'] == fingerprint and old['error'] == error)
-            if same and now - old['at'] < self.heartbeat:
+            if same:  # (no frame: clients keep the connection alive with the stream's pings)
                 return False
             scope = json.dumps(topic)
             packet, size = self.updates.sized_response(scope, value, old['version'] if old and old['error'] == error else '')
@@ -160,7 +193,7 @@ class LiveFeed:
                 with self.condition:
                     due = min((self.backoff.get(topic, (1, 0))[1] for topic in self.refs if self.refs[topic]),
                               default=float('inf'))
-                self.dirty.wait(min(max(due - time.monotonic(), 0), self.heartbeat))
+                self.dirty.wait(min(max(due - time.monotonic(), 0), self.idle))
                 self.dirty.clear()
                 with self.condition:
                     urgent, self.urgent = self.urgent, False
@@ -212,7 +245,7 @@ class LiveFeed:
         while not self.stop.is_set():
             with self.condition:
                 self.condition.wait_for(lambda: self.stop.is_set() or (
-                    bool(self.latest) if sequence < 0 else self.sequence != sequence), timeout=10)
+                    bool(self.latest) if sequence < 0 else self.sequence != sequence), timeout=5)
                 if self.stop.is_set():
                     return
                 oldest = self.events[0][0] if self.events else self.sequence + 1
@@ -227,7 +260,13 @@ class LiveFeed:
                 else:
                     result = [event for seq, topic, event, _ in self.events if seq > sequence and topic in topics]
                 sequence = self.sequence
+                if not result:
+                    # Reads are event-driven, so nothing sent means nothing changed: the ping names
+                    # the topics still current (sent, no error, no read stuck for 10 s or more).
+                    now = time.monotonic()
+                    fresh = [list(topic) for topic in topics if (item := self.latest.get(topic)) and not item['error']
+                             and not (topic in self.pending and not self.pending[topic].done() and now - self.started.get(topic, now) >= 10)]
             if result:
                 yield from result
             else:
-                yield {'event': 'ping', 'data': {}}
+                yield {'event': 'ping', 'data': {'fresh': fresh}}

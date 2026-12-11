@@ -66,6 +66,11 @@ test('state updates and pings cannot hide a stale or failed conversation subscri
   source.emit('reset',[{topic:['state'],packet:{version:'s3',value:{agents:['a']}}},
     {topic:['preview','a',true],packet:{version:'p2',value:{text:'Recovered'}}}]);
   assert.equal(client.healthy,true);
+  // Unchanged topics send no frames; the hub's ping names those still current.
+  time+=13000;source.emit('ping',{fresh:[['state']]});
+  assert.equal(client.healthy,false,'A ping that leaves out the chat cannot vouch for it');
+  source.emit('ping',{fresh:[['state'],['preview','a',true]]});
+  assert.equal(client.healthy,true,'A ping naming every topic keeps an unchanged stream healthy');
   source.emit('update',{topic:['preview','a',true],error:true,packet:{version:'e1',value:{error:'Host unavailable'}}});
   assert.equal(client.healthy,false,'Preview errors must re-enable polling immediately');
   client.close();
