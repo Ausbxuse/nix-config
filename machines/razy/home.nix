@@ -27,8 +27,8 @@ in {
   # Plover shows every Qt warning as a dialog; on Wayland Qt's input-method code warns
   # harmlessly about text-input focus ("Trying to disable … but 0x0 is focused").
   home.packages = [
-    # valerie: the GPUI workspace app (~/src/public/valerie); brings its .desktop entry and icon.
-    inputs.valerie.packages.${pkgs.stdenv.hostPlatform.system}.default
+    # The desktop uses the per-user connections in ~/.config/valerie/hosts.json.
+    inputs.valerie.packages.${pkgs.stdenv.hostPlatform.system}.valerie
     pkgs.gnomeExtensions.brightness-control-using-ddcutil
     (pkgs.symlinkJoin {
       name = "plover";

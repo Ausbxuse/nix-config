@@ -42,6 +42,22 @@
         "type": "github"
       }
     },
+    "crane": {
+      "locked": {
+        "lastModified": 1794962885,
+        "narHash": "sha256-zrweT2tXbcWiJMACOhOr2eYFJKVa6g59ouRaZ3BS5Do=",
+        "owner": "ipetkov",
+        "repo": "crane",
+        "rev": "95e62def851e9d650f0eab63cb4f59a3306e20bd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ipetkov",
+        "repo": "crane",
+        "rev": "95e62def851e9d650f0eab63cb4f59a3306e20bd",
+        "type": "github"
+      }
+    },
     "de": {
       "inputs": {
         "nixpkgs": [
@@ -291,6 +307,22 @@
         "type": "github"
       }
     },
+    "nixpkgs_4": {
+      "locked": {
+        "lastModified": 1795761588,
+        "narHash": "sha256-lyvlcjA/bJySrgwKiEoIYFNkDJM6aOck6/9gGRm9He4=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "78cc855faf4382e44b781c23bf9f456b924ef0e2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "78cc855faf4382e44b781c23bf9f456b924ef0e2",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "claude-code-nix": "claude-code-nix",
@@ -377,23 +409,21 @@
     },
     "valerie": {
       "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
+        "crane": "crane",
+        "nixpkgs": "nixpkgs_4"
       },
       "locked": {
-        "lastModified": 1796031812,
-        "narHash": "sha256-m1uFJdcx0DO4fw3loHRwKgzjLlFofvlKt/5xFFJZYR8=",
-        "ref": "master",
-        "rev": "98e8f1d32855c1fa1c168ee58fe1726349c6686a",
-        "revCount": 125,
-        "type": "git",
-        "url": "file:///home/zhenyu/src/public/valerie"
+        "lastModified": 1797650075,
+        "narHash": "sha256-pOQj+six52MHr8pdiLh8BvY5x/bDyuLbXpJwUscgWYg=",
+        "owner": "Ausbxuse",
+        "repo": "valerie",
+        "rev": "41cb67c7f536de6ee219f7b252502d5885e2f45b",
+        "type": "github"
       },
       "original": {
-        "ref": "master",
-        "type": "git",
-        "url": "file:///home/zhenyu/src/public/valerie"
+        "owner": "Ausbxuse",
+        "repo": "valerie",
+        "type": "github"
       }
     },
     "zsh-better-prompt": {

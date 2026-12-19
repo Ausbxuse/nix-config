@@ -49,12 +49,8 @@
       url = "github:ausbxuse/de";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # The valerie desktop app (local repo, no remote yet); only razy's home uses it.
-    # `nix flake update valerie` picks up new commits on its master.
-    valerie = {
-      url = "git+file:///home/zhenyu/src/public/valerie?ref=master";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    # Keep Valerie's own nixpkgs pin so its desktop and server share builds.
+    valerie.url = "github:Ausbxuse/valerie";
   };
 
   outputs = {nixpkgs, ...} @ inputs: let
