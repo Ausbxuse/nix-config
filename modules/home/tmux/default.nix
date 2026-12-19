@@ -283,14 +283,6 @@ in {
     source = ./pair-toggle.sh;
     executable = true;
   };
-  home.file.".local/bin/tmux/agent-bar.sh" = {
-    source = ./agent-bar.sh;
-    executable = true;
-  };
-  home.file.".local/bin/tmux/reading-width.sh" = {
-    source = ./reading-width.sh;
-    executable = true;
-  };
   home.file.".local/bin/tmux/claude-notify.sh" = {
     source = ./claude-notify.sh;
     executable = true;

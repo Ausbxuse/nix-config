@@ -79,6 +79,23 @@ class DesktopIntegrationTest(unittest.TestCase):
         subprocess.run(["bash", str(WORKBENCH), "sync", "test"], env=self.env,
                        check=True, capture_output=True, text=True, timeout=10)
 
+    def test_agent_stays_full_width_after_reloading_old_layout(self):
+        self.option("@task-root", str(self.home))
+        self.tmux("set", "-p", "-t", self.pane, "@pane-role", "agent")
+        self.tmux("set", "-g", "@reading-width", "80")
+        self.tmux("set-hook", "-g", "window-layout-changed[95]", "run-shell true")
+        self.tmux("set-hook", "-g", "client-attached[96]", "run-shell true")
+        self.tmux("set-hook", "-g", "client-attached[10]", "run-shell true")
+        for width in (200, 70, 160):
+            self.tmux("source-file", str(WORKBENCH.with_name("tmux.conf")))
+            self.tmux("resize-window", "-t", "test", "-x", str(width))
+            self.assertEqual(self.tmux("list-panes", "-t", "test", "-F",
+                                       "#{pane_id} #{pane_width}"), f"{self.pane} {width}")
+        hooks = self.tmux("show-hooks", "-g") + self.tmux("show-hooks", "-gw")
+        self.assertIn("client-attached[10]", hooks)
+        self.assertNotIn("client-attached[96]", hooks)
+        self.assertNotIn("window-layout-changed[95]", hooks)
+
     def test_cached_completion_survives_missing_process_fd_and_empty_summary(self):
         self.transcript("task_complete")
         self.tmux("set-option", "-wu", "-t", self.pane, "@agent-summary")
