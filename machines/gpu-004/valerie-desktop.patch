@@ -1,0 +1,886 @@
+diff --git a/desktop/src/agents/ended.rs b/desktop/src/agents/ended.rs
+index 5c6d939..e15d656 100644
+--- a/desktop/src/agents/ended.rs
++++ b/desktop/src/agents/ended.rs
+@@ -65,14 +65,6 @@ impl AgentsView {
+             .child(column(note))
+     }
+
+-    /// The open agent isn't listed: shown as ended, as the session saved it (a restored window).
+-    pub fn show_ended(&mut self, agent: Agent, cx: &mut Context<Self>) {
+-        if self.state.open == Some(agent.id()) && self.state.agent().is_none() {
+-            self.state.ended = Some(agent);
+-            cx.notify();
+-        }
+-    }
+-
+     /// `R` or a click on the note: resumes the ended agent and opens it once listed.
+     pub(super) fn resume_ended(&mut self, cx: &mut Context<Self>) {
+         let Some(agent) = self.state.ended.clone() else {
+diff --git a/desktop/src/agents/outbox.rs b/desktop/src/agents/outbox.rs
+index 57573f4..aa2af14 100644
+--- a/desktop/src/agents/outbox.rs
++++ b/desktop/src/agents/outbox.rs
+@@ -55,7 +55,7 @@ impl AgentsView {
+                 .background_spawn(async move { remote::send(&id, &typed, &pictures) })
+                 .await;
+             let _ = this.update(cx, |this, cx| {
+-                let failed = outcome.is_err();
++                let failed = outcome.is_err() && !this.state.confirmed;
+                 match this.state.sent(outcome) {
+                     Do::Send(id, text) => {
+                         let (images, kept) = this.take_held(&text);
+diff --git a/desktop/src/agents/state.rs b/desktop/src/agents/state.rs
+index e53824c..fada0c6 100644
+--- a/desktop/src/agents/state.rs
++++ b/desktop/src/agents/state.rs
+@@ -27,10 +27,17 @@ pub struct Agents {
+     pub queued: Vec<String>,
+     /// Prompts typed while another was on its way, sent in turn once it lands.
+     pub held: Vec<String>,
++    /// Only the first held entry may already have reached the agent despite a timeout.
++    pub(super) retry_receipt: Option<Pending>,
++    /// A queue entry can disappear again before the POST returns.
++    pub(super) confirmed: bool,
+     /// The turn in progress.
+     pub working: Option<Working>,
+     /// The open agent, gone from the list: its conversation stays, shown as ended.
+     pub ended: Option<Agent>,
++    /// Saved identity until this host has supplied its first list.
++    pub(super) restoring: Option<Agent>,
++    pub(super) listed: bool,
+     /// What is shown is from memory (`seen`), or nothing: the server's answer, a `Reset`, is
+     /// still to come and replaces all of it.
+     pub awaiting: bool,
+@@ -98,18 +105,7 @@ impl Agents {
+
+     fn take(&mut self, event: Event) {
+         match event {
+-            Event::Agents(list) => {
+-                let gone = self.agent().cloned().or_else(|| self.ended.clone());
+-                self.list = list;
+-                if self.agent().is_some() {
+-                    self.ended = None;
+-                }
+-                if (self.open.as_ref()).is_some_and(|id| !self.list.iter().any(|a| a.id() == *id)) {
+-                    let messages = std::mem::take(&mut self.messages);
+-                    self.close();
+-                    (self.ended, self.messages) = (gone, messages);
+-                }
+-            }
++            Event::Agents(list) => self.update_list(list),
+             Event::Reset(messages) => {
+                 self.messages = messages;
+                 if std::mem::take(&mut self.awaiting) {
+@@ -275,12 +271,18 @@ impl Agents {
+         self.typing = None;
+         self.queued.clear();
+         self.held.clear();
++        self.retry_receipt = None;
++        self.confirmed = false;
+         self.working = None;
+         self.ended = None;
++        self.restoring = None;
+         self.awaiting = false;
+     }
+ }
+
++#[path = "state_restore.rs"]
++mod restore;
++
+ #[path = "state_send.rs"]
+ mod send;
+
+diff --git a/desktop/src/agents/state_restore.rs b/desktop/src/agents/state_restore.rs
+new file mode 100644
+index 0000000..cc83c88
+--- /dev/null
++++ b/desktop/src/agents/state_restore.rs
+@@ -0,0 +1,159 @@
++//! A saved agent's identity can supply a preview before its host reports who is running.
++
++use super::{Agent, Agents};
++
++impl Agents {
++    /// Only use the saved agent for presentation. Its idle status is a placeholder.
++    pub fn preview_agent(&self) -> Option<&Agent> {
++        self.agent().or(self.restoring.as_ref())
++    }
++
++    fn reported(&self, agent: &Agent) -> bool {
++        // A standalone server sends Agents alone, even for an empty list.
++        self.listed
++            && (self.hosts.is_empty() || self.hosts.iter().any(|h| h.name == agent.host && h.up))
++    }
++
++    pub(in crate::agents) fn restore(&mut self, agent: Agent) {
++        if self.agent().is_some() || self.open.as_ref() != Some(&agent.id()) {
++            return;
++        }
++        if self.reported(&agent) {
++            self.end(Some(agent));
++        } else {
++            self.restoring = Some(agent);
++        }
++    }
++
++    pub(super) fn update_list(&mut self, list: Vec<Agent>) {
++        let previous = self.agent().cloned();
++        self.list = list;
++        self.listed = true;
++        if self.open.is_none() {
++            return;
++        }
++        if let Some(live) = self.agent() {
++            // A recycled pid must not keep a preview from a different project.
++            if self.awaiting
++                && self
++                    .restoring
++                    .as_ref()
++                    .is_some_and(|a| a.cwd != live.cwd || a.name != live.name)
++            {
++                self.messages.clear();
++            }
++            self.restoring = None;
++        } else if let Some(saved) = self.restoring.take() {
++            self.restore(saved);
++        } else {
++            self.end(previous);
++        }
++    }
++
++    fn end(&mut self, agent: Option<Agent>) {
++        let messages = std::mem::take(&mut self.messages);
++        self.close();
++        self.ended = agent;
++        self.messages = messages;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::agents::state::{Do, tests::agent};
++    use valerie_proto::{Event, Host, Message, Role};
++
++    fn saved() -> Agent {
++        Agent {
++            host: "workstation".into(),
++            name: "dex2".into(),
++            ..agent(42)
++        }
++    }
++
++    fn startup() -> Agents {
++        let mut s = Agents::default();
++        s.select(saved().id());
++        s.restore(saved());
++        s
++    }
++
++    fn messages(text: &str) -> Vec<Message> {
++        vec![Message::said(Role::User, text)]
++    }
++
++    #[test]
++    fn cached_thread_before_first_list_then_live() {
++        let mut s = startup();
++        assert!(s.awaiting && s.ended.is_none() && s.agent().is_none());
++        assert_eq!(s.preview_agent(), Some(&saved()));
++        assert!(matches!(s.submit("wait".into()), Do::Refuse(_)));
++        assert!(s.recall(&saved().id(), messages("cached")));
++        s.apply(Event::Agents(vec![saved()]));
++        assert!(s.ended.is_none() && s.restoring.is_none());
++        assert_eq!(s.messages, messages("cached"));
++        s.apply(Event::Reset(messages("live")));
++        assert!(!s.awaiting);
++        assert_eq!(s.messages, messages("live"));
++    }
++
++    #[test]
++    fn conversation_can_beat_the_list_and_disk() {
++        let mut s = startup();
++        s.apply(Event::Reset(messages("live")));
++        assert!(!s.recall(&saved().id(), messages("late")));
++        assert!(s.ended.is_none() && !s.awaiting);
++        s.apply(Event::Agents(vec![saved()]));
++        assert_eq!(s.messages, messages("live"));
++    }
++
++    #[test]
++    fn empty_list_confirms_the_end_before_or_after_opening() {
++        for early in [false, true] {
++            let mut s = Agents::default();
++            if early {
++                s.apply(Event::Agents(vec![]));
++            }
++            s.select(saved().id());
++            s.restore(saved());
++            if !early {
++                assert!(s.recall(&saved().id(), messages("cached")));
++                s.apply(Event::Agents(vec![]));
++                assert_eq!(s.messages, messages("cached"));
++            }
++            assert!(s.open.is_none() && !s.awaiting);
++            assert_eq!(s.ended, Some(saved()));
++            s.apply(Event::Agents(vec![saved()]));
++            assert_eq!(s.returned(), Some(saved().id()));
++        }
++    }
++
++    #[test]
++    fn another_hosts_list_cannot_end_the_restored_agent() {
++        let mut s = startup();
++        let hosts = |up| {
++            Event::Hosts(vec![Host {
++                name: saved().host,
++                up,
++            }])
++        };
++        s.apply(hosts(false));
++        s.apply(Event::Agents(vec![agent(42)]));
++        assert!(s.ended.is_none() && s.awaiting);
++        s.apply(hosts(true));
++        s.apply(Event::Agents(vec![saved()]));
++        assert_eq!(s.agent(), Some(&saved()));
++    }
++
++    #[test]
++    fn recycled_pid_drops_the_saved_preview() {
++        let mut s = startup();
++        assert!(s.recall(&saved().id(), messages("cached")));
++        s.apply(Event::Agents(vec![Agent {
++            cwd: "/other".into(),
++            ..saved()
++        }]));
++        assert!(s.messages.is_empty());
++    }
++}
+diff --git a/desktop/src/agents/state_send.rs b/desktop/src/agents/state_send.rs
+index da915df..41d7450 100644
+--- a/desktop/src/agents/state_send.rs
++++ b/desktop/src/agents/state_send.rs
+@@ -15,7 +15,11 @@ const STARTING: Duration = Duration::from_secs(10);
+ impl Agents {
+     /// The composer's text, to send to the open agent; one message is on its way at a time.
+     pub fn submit(&mut self, text: String) -> Do {
+-        let busy = self.pending.as_ref().is_some_and(|p| p.failed.is_none());
++        if self.restoring.is_some() {
++            return Do::Refuse("waiting for the agent list");
++        }
++        let busy = self.retry_receipt.is_some()
++            || self.pending.as_ref().is_some_and(|p| p.failed.is_none());
+         let typing = self.typing.clone().filter(|_| self.ask.is_some());
+         if let (Some(id), Some(key)) = (self.open.clone(), typing) {
+             return Do::Write(id, key, text);
+@@ -33,6 +37,7 @@ impl Agents {
+                 if idle {
+                     self.starting = Some((SystemTime::now(), self.messages.len()));
+                 }
++                self.confirmed = false;
+                 self.pending = Some(Pending {
+                     text: text.clone(),
+                     failed: None,
+@@ -50,16 +55,18 @@ impl Agents {
+     /// it), one refused while the agent works is held (`Hold`) and sent when its turn ends
+     /// (`retry`), as iter-864's receipt; a landed one sends the next held prompt.
+     pub fn sent(&mut self, outcome: Result<(), String>) -> Do {
+-        let (echoed, listed) = (self.echoed().1, self.listed());
+-        match outcome {
++        // The stream can win the race with a failed HTTP response.
++        let confirmed = std::mem::take(&mut self.confirmed);
++        match if confirmed { Ok(()) } else { outcome } {
+             Ok(()) => {
+                 // its bubble stays until the transcript echoes it (or the queue lists it)
+-                let landed = self.pending.take().filter(|_| !echoed && !listed);
++                let landed = self.pending.take().filter(|_| !confirmed);
+                 self.landed.extend(landed);
+             }
+             Err(_) if self.busy() && self.pending.is_some() => {
+-                let text = self.pending.take().map(|p| p.text).unwrap_or_default();
+-                self.held.insert(0, text);
++                let pending = self.pending.take().expect("checked above");
++                self.held.insert(0, pending.text.clone());
++                self.retry_receipt = Some(pending);
+                 self.starting = None;
+                 return Do::Hold;
+             }
+@@ -86,6 +93,7 @@ impl Agents {
+         let free = !self.busy() && self.pending.is_none() && self.ask.is_none();
+         match free && !self.held.is_empty() {
+             true => {
++                self.retry_receipt = None;
+                 let next = self.held.remove(0);
+                 self.submit(next)
+             }
+@@ -142,15 +150,24 @@ impl Agents {
+     /// After each event: the echoed or queued bubbles go; a turn that started (an answer, its
+     /// status, a question) ends `starting`.
+     pub(super) fn settle(&mut self) {
+-        let (landed, _) = self.echoed();
++        let (landed, echoed) = self.echoed();
++        self.confirmed |= echoed
++            || self
++                .pending
++                .as_ref()
++                .is_some_and(|p| p.listed(&self.queued));
+         self.landed.drain(..landed);
+-        let queued = &self.queued;
+-        let listed = |p: &Pending| {
+-            queued[p.queue.min(queued.len())..]
+-                .iter()
+-                .any(|q| same(q, &p.text))
+-        };
+-        self.landed.retain(|p| !listed(p));
++        if self.retry_receipt.as_ref().is_some_and(|p| {
++            p.listed(&self.queued)
++                || self
++                    .user_messages()
++                    .skip(p.users)
++                    .any(|m| same(&m.text, &p.text))
++        }) {
++            self.retry_receipt = None;
++            self.held.remove(0);
++        }
++        self.landed.retain(|p| !p.listed(&self.queued));
+         let answered = |(_, at): &(SystemTime, usize)| {
+             let after = self.messages.get(*at..).unwrap_or_default();
+             after.iter().any(|m| m.role != Role::User)
+@@ -163,8 +180,7 @@ impl Agents {
+     /// The unechoed bubbles: those starting a turn (`idle`: sent while idle and not failed), or
+     /// the others.
+     fn shown(&self, idle: bool) -> impl Iterator<Item = &Pending> {
+-        let (_, echoed) = self.echoed();
+-        let pending = self.pending.as_ref().filter(|_| !echoed && !self.listed());
++        let pending = self.pending.as_ref().filter(|_| !self.confirmed);
+         let all = self.landed.iter().chain(pending);
+         all.filter(move |p| idle == (p.idle && p.failed.is_none()))
+     }
+@@ -188,22 +204,32 @@ impl Agents {
+         (count, echoed)
+     }
+
+-    /// The message on its way, already listed last in its queue (an entry added since).
+-    fn listed(&self) -> bool {
+-        let pending = self.pending.as_ref().filter(|p| p.failed.is_none());
+-        let last = |p: &Pending| self.queued.last().filter(|_| self.queued.len() > p.queue);
+-        pending.is_some_and(|p| last(p).is_some_and(|q| same(q, &p.text)))
++    fn user_messages(&self) -> impl Iterator<Item = &valerie_proto::Message> {
++        self.messages
++            .iter()
++            .filter(|m| m.role == Role::User && m.from.is_empty())
+     }
+
+-    /// The user's own messages the transcript holds (another session's prompts aside).
+     fn users(&self) -> usize {
+-        let own = |m: &&valerie_proto::Message| m.role == Role::User && m.from.is_empty();
+-        self.messages.iter().filter(own).count()
++        self.user_messages().count()
++    }
++}
++
++impl Pending {
++    /// Only entries added after this send can acknowledge it.
++    fn listed(&self, queue: &[String]) -> bool {
++        self.failed.is_none() && queue.iter().skip(self.queue).any(|q| same(q, &self.text))
+     }
+ }
+
+ fn same(a: &str, b: &str) -> bool {
++    // The server appends upload paths after the desktop has recorded the typed caption.
+     a.split_whitespace().eq(b.split_whitespace())
++        || (a.contains(valerie_proto::images::IMAGE_HEADER)
++            && valerie_proto::images::attached_images(a)
++                .0
++                .split_whitespace()
++                .eq(b.split_whitespace()))
+ }
+
+ #[cfg(test)]
+diff --git a/desktop/src/agents/state_send_tests.rs b/desktop/src/agents/state_send_tests.rs
+index 49c5fc8..eb982f2 100644
+--- a/desktop/src/agents/state_send_tests.rs
++++ b/desktop/src/agents/state_send_tests.rs
+@@ -109,3 +109,57 @@ fn the_same_words_again_show_at_once_beside_their_queued_twin() {
+     let keys: Vec<String> = s.unsent().into_iter().map(|(k, ..)| k).collect();
+     assert_eq!(keys, ["q:0", "q:1"], "listed: the queue's own bubbles");
+ }
++
++#[test]
++fn a_wrapped_queue_receipt_before_or_after_timeout_prevents_retry() {
++    for early in [true, false] {
++        let mut s = opened();
++        s.apply(Event::Working(Some(Default::default())));
++        let text = "corner cutting, and turn";
++        let receipt = || Event::Queued(vec!["corner cutting,\nand turn".into()]);
++        assert_eq!(s.submit(text.into()), Do::Send(id(1), text.into()));
++        if early {
++            s.apply(receipt());
++        }
++        let next = s.sent(Err("504".into()));
++        assert_eq!(next, if early { Do::Nothing } else { Do::Hold });
++        s.apply(receipt());
++        assert_eq!(s.unsent().len(), 1);
++        s.apply(Event::Queued(vec![]));
++        s.apply(Event::Working(None));
++        assert_eq!(s.retry(), Do::Nothing);
++        assert!(s.unsent().is_empty());
++    }
++}
++
++#[test]
++fn a_late_echo_retires_only_the_attempted_send() {
++    use valerie_proto::{Message, Role};
++    let mut s = opened();
++    s.apply(Event::Working(Some(Default::default())));
++    s.submit("again".into());
++    assert_eq!(s.submit("again".into()), Do::Hold);
++    assert_eq!(s.sent(Err("504".into())), Do::Hold);
++    s.apply(Event::Message(Message {
++        role: Role::User,
++        text: "again".into(),
++        ..Message::default()
++    }));
++    assert_eq!(s.held, ["again"]);
++    s.apply(Event::Working(None));
++    assert_eq!(s.retry(), Do::Send(id(1), "again".into()));
++}
++
++#[test]
++fn an_old_queue_entry_cannot_cancel_a_repeat_but_a_new_one_can() {
++    let mut s = opened();
++    s.apply(Event::Working(Some(Default::default())));
++    s.apply(Event::Queued(vec!["again".into()]));
++    s.submit("again".into());
++    assert_eq!(s.sent(Err("timeout".into())), Do::Hold);
++    s.apply(Event::Queued(vec!["again".into()]));
++    assert_eq!(s.held, ["again"]);
++    s.apply(Event::Queued(vec!["again".into(), "again".into()]));
++    assert!(s.held.is_empty());
++    assert_eq!(s.unsent().len(), 2);
++}
+diff --git a/desktop/src/agents/step_line.rs b/desktop/src/agents/step_line.rs
+index 9a465ef..b35f464 100644
+--- a/desktop/src/agents/step_line.rs
++++ b/desktop/src/agents/step_line.rs
+@@ -96,7 +96,7 @@ pub fn step_line(step: &Step, is_open: bool, cx: &Ctx) -> AnyElement {
+         // a running command says so in its own box (the user: no extra spinner for it)
+         .when(
+             cx.busy && step.state == ToolState::Running && step.kind != ToolKind::Execute,
+-            |d| d.child(loader(theme)),
++            |d| d.child(loader(theme, CHEVRON())),
+         )
+         .on_hover(move |on, window, cx| hover(&h, *on, window, cx));
+     if !expandable {
+@@ -196,12 +196,12 @@ pub const TURN: Duration = Duration::from_secs(1);
+ /// (`motion::mark_clock`) as a view of its own (`mover::mover`: a tick draws only the loader):
+ /// its angle from the time, so every loader on screen turns alike, with no 36-degree jumps.
+ /// Nothing ticks once no step runs.
+-pub fn loader(theme: &Theme) -> AnyElement {
++pub fn loader(theme: &Theme, side: f32) -> AnyElement {
+     let accent = theme.accent;
+     let draw = move || {
+         let t = crate::motion::phase(std::time::Instant::now(), TURN);
+         let arc = icon("loader")
+-            .size(px(CHEVRON()))
++            .size(px(side))
+             .text_color(accent)
+             .with_transformation(Transformation::rotate(percentage(t)));
+         div()
+diff --git a/desktop/src/agents/view.rs b/desktop/src/agents/view.rs
+index f5f48ec..573dfa5 100644
+--- a/desktop/src/agents/view.rs
++++ b/desktop/src/agents/view.rs
+@@ -126,10 +126,16 @@ impl AgentsView {
+     pub(super) fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
+         let agents = matches!(event, Event::Agents(_));
+         // On startup the restored window can open before the list tells us its project.
+-        let unlisted = agents && self.state.awaiting && self.state.agent().is_none();
++        let unlisted = agents && self.state.awaiting && self.state.preview_agent().is_none();
+         let working = matches!(event, Event::Working(_) | Event::Ask(_));
+         let save = matches!(event, Event::Reset(_) | Event::Working(None));
++        let held = self.state.held.len();
+         self.state.apply(event);
++        // A late receipt drops the corresponding retry draft, even for identical captions.
++        if self.state.held.len() < held {
++            self.outbox
++                .drain(..(held - self.state.held.len()).min(self.outbox.len()));
++        }
+         if save {
+             super::left::save(&self.state);
+         }
+@@ -189,21 +195,28 @@ impl AgentsView {
+
+     /// Opens the agent's conversation (a rail tile, `Alt-j`).
+     pub fn follow(&mut self, id: AgentId, cx: &mut Context<Self>) {
++        self.follow_saved(id, None, cx);
++    }
++
++    /// A saved window already knows the identity needed for the disk preview.
++    pub fn follow_saved(&mut self, id: AgentId, saved: Option<Agent>, cx: &mut Context<Self>) {
+         self.focus_pane = true;
+         self.keep_place(&id);
+         if self.state.open.as_ref() != Some(&id) {
+             super::left::save(&self.state);
+         }
+         if let Do::Follow(id) = self.state.select(id) {
++            if let Some(agent) = saved {
++                self.state.restore(agent);
++            }
+             self.recall(&id, cx);
+             self.left_agent();
+             self.outputs.clear();
+             self.jump_bottom();
+-            self.following = Some(client::stream(
+-                id.route(&routes::stream(id.pid)),
+-                cx,
+-                Self::apply,
+-            ));
++            self.following =
++                self.state.open.as_ref().map(|open| {
++                    client::stream(open.route(&routes::stream(open.pid)), cx, Self::apply)
++                });
+             self.target(cx);
+             self.sync_tray(cx);
+             self.refresh();
+@@ -216,15 +229,22 @@ impl AgentsView {
+         if self.state.seen.contains_key(id) {
+             return;
+         }
+-        let Some(path) = self.state.agent().map(super::left::file) else {
++        let Some(path) = self.state.preview_agent().map(super::left::file) else {
+             return;
+         };
+         let id = id.clone();
+-        let load = cx.background_spawn(async move { super::left::load(&path) });
++        let load = cx.background_spawn(async move { (super::left::load(&path), path) });
+         cx.spawn(async move |this, cx| {
+-            let Some(messages) = load.await else { return };
++            let (Some(messages), path) = load.await else {
++                return;
++            };
+             let _ = this.update(cx, |this, cx| {
+-                if this.state.recall(&id, messages) {
++                if this
++                    .state
++                    .preview_agent()
++                    .is_some_and(|a| super::left::file(a) == path)
++                    && this.state.recall(&id, messages)
++                {
+                     this.sync_tray(cx);
+                     this.refresh();
+                     cx.notify();
+@@ -250,7 +270,7 @@ impl AgentsView {
+
+     /// Tells the composer whom it writes to.
+     fn target(&mut self, cx: &mut Context<Self>) {
+-        let name = self.state.agent().map(|a| a.name.clone());
++        let name = self.state.preview_agent().map(|a| a.name.clone());
+         let cwd = self.state.agent().map(|a| a.cwd.clone());
+         let open = self.state.open.clone();
+         let others: Vec<_> = self
+diff --git a/desktop/src/agents/view_draw.rs b/desktop/src/agents/view_draw.rs
+index 5b17953..5b2b6a6 100644
+--- a/desktop/src/agents/view_draw.rs
++++ b/desktop/src/agents/view_draw.rs
+@@ -35,6 +35,17 @@ impl Render for AgentsView {
+             .on_key_down(cx.listener(Self::on_key))
+             .child(self.thread_pane(thread, cx))
+             .on_children_prepainted(self.rail_measure(cx))
++            .when(self.state.awaiting && self.rows.is_empty(), |d| {
++                d.child(
++                    div()
++                        .absolute()
++                        .inset_0()
++                        .flex()
++                        .items_center()
++                        .justify_center()
++                        .child(crate::agents::step_line::loader(&theme, size::STEP_H())),
++                )
++            })
+             .children(self.rail_el(&theme, cx))
+             .child(composer)
+             .children(down)
+diff --git a/desktop/src/local.rs b/desktop/src/local.rs
+index e0b8519..ff7bb7b 100644
+--- a/desktop/src/local.rs
++++ b/desktop/src/local.rs
+@@ -110,8 +110,10 @@ impl Both {
+         match line {
+             From::Hub(Line::Event(event)) => self.hub_event(*event),
+             From::Here(Line::Event(event)) => self.here_event(*event),
+-            From::Here(Line::Up(up)) if up != self.here.up => {
+-                self.here.up = up;
++            // A connected socket doesn't tell us which agents survived a restart.
++            // Only here_event can publish the first list (including an empty one).
++            From::Here(Line::Up(false)) if self.here.up => {
++                self.here.up = false;
+                 self.here.agents.clear();
+                 self.frame()
+             }
+diff --git a/desktop/src/local_tests.rs b/desktop/src/local_tests.rs
+index 81d9e37..d4307d4 100644
+--- a/desktop/src/local_tests.rs
++++ b/desktop/src/local_tests.rs
+@@ -68,7 +68,8 @@ fn this_machine_joins_the_hubs_hosts() {
+ #[test]
+ fn a_hub_without_workers_is_named_by_its_agents() {
+     let mut both = Both::new("desk".into());
+-    both.take(From::Here(Line::Up(true)));
++    assert!(both.take(From::Here(Line::Up(true))).is_empty());
++    both.take(From::Here(ev(Event::Agents(vec![]))));
+     let got = both.take(From::Hub(ev(Event::Agents(vec![agent("hub1", 1)]))));
+     assert_eq!(shown(&got).0, s(&[("hub1", true), ("desk", true)]));
+ }
+diff --git a/desktop/src/shell/agent.rs b/desktop/src/shell/agent.rs
+index d2583e3..c508363 100644
+--- a/desktop/src/shell/agent.rs
++++ b/desktop/src/shell/agent.rs
+@@ -12,6 +12,13 @@ use crate::agents::view::AgentsView;
+ impl Column for AgentsView {
+     fn header(&self, _: &App) -> Header {
+         let Some(agent) = self.state().agent() else {
++            if let Some(saved) = self.state().preview_agent() {
++                return Header {
++                    mode: self.mode(),
++                    place: place(saved),
++                    ..Header::default()
++                };
++            }
+             return self
+                 .state()
+                 .ended
+diff --git a/desktop/src/shell/restore.rs b/desktop/src/shell/restore.rs
+index 4070d40..e9fa78b 100644
+--- a/desktop/src/shell/restore.rs
++++ b/desktop/src/shell/restore.rs
+@@ -256,23 +256,21 @@ impl Shell {
+         self.saver.drafted = open;
+     }
+
+-    /// Opens a window's agent; one not listed (gone since it was saved) shows as ended.
++    /// Use the saved identity for the preview while the server checks the agent.
+     pub(super) fn follow_window(&mut self, id: AgentId, cx: &mut Context<Self>) {
+-        let was = self.saver.known.get(&id).cloned();
+-        self.agents.update(cx, |v, cx| {
+-            v.follow(id.clone(), cx);
+-            if let Some((name, cwd)) = was {
+-                let status = valerie_proto::Status::Idle;
+-                let agent = valerie_proto::Agent {
+-                    host: id.host.clone(),
+-                    pid: id.pid,
+-                    name,
+-                    cwd,
+-                    status,
+-                    last: Vec::new(),
+-                };
+-                v.show_ended(agent, cx);
+-            }
+-        });
++        let saved = self
++            .saver
++            .known
++            .get(&id)
++            .map(|(name, cwd)| valerie_proto::Agent {
++                host: id.host.clone(),
++                pid: id.pid,
++                name: name.clone(),
++                cwd: cwd.clone(),
++                status: valerie_proto::Status::Idle,
++                last: Vec::new(),
++            });
++        self.agents
++            .update(cx, |v, cx| v.follow_saved(id, saved, cx));
+     }
+ }
+diff --git a/desktop/src/shell/shown.rs b/desktop/src/shell/shown.rs
+index 16d32bf..befa753 100644
+--- a/desktop/src/shell/shown.rs
++++ b/desktop/src/shell/shown.rs
+@@ -14,7 +14,7 @@ impl Shell {
+             return None;
+         }
+         let state = self.agents.read(cx).state();
+-        state.agent().or(state.ended.as_ref())
++        state.preview_agent().or(state.ended.as_ref())
+     }
+
+     /// The focused terminal's current folder, asked of its tmux now.
+diff --git a/desktop/src/shell/strip.rs b/desktop/src/shell/strip.rs
+index 1bf7a02..519dd08 100644
+--- a/desktop/src/shell/strip.rs
++++ b/desktop/src/shell/strip.rs
+@@ -12,7 +12,7 @@ pub const AGENT: ColId = 0;
+ /// `Alt-0` cycles these shares of the window; the agent column its own.
+ const PRESETS: [f32; 3] = [1.0 / 3.0, 0.5, 2.0 / 3.0];
+ const AGENT_PRESETS: [f32; 3] = [1.0, 2.0 / 3.0, 0.5];
+-/// The whole-window agent column's share once a column opens beside it.
++/// Largest automatic share for the agent when a column opens beside it.
+ const AGENT_BESIDE: f32 = 2.0 / 3.0;
+ /// `Alt-=` / `Alt--` step, and the narrowest shares.
+ const STEP: f32 = 0.1;
+@@ -94,14 +94,15 @@ impl Strip {
+     }
+
+     /// A new column right of the focused one, focused; its id. Opened from the whole-window
+-    /// agent column, the agent's narrows to ⅔ first, so both stay in view.
++    /// agent column, the agent makes room for the requested width.
+     pub fn open(&mut self, share: f32) -> ColId {
+-        self.make_room();
++        let share = share.clamp(MIN, 1.0);
++        self.make_room(share);
+         let id = self.next;
+         self.next += 1;
+         let col = Col {
+             id,
+-            share: share.clamp(MIN, 1.0),
++            share,
+             max: false,
+         };
+         let at = if self.cols.is_empty() {
+@@ -130,6 +131,17 @@ impl Strip {
+             col.share = share.clamp(MIN, 1.0);
+             col.max = *max;
+         }
++        // Older sessions saved the automatic ⅔ + ½ split. Neither side could
++        // show its neighbour, since the renderer hides partially visible sheets.
++        if self.agent
++            && let [agent, other] = &mut self.cols[..]
++            && !agent.max
++            && !other.max
++            && agent.share == AGENT_BESIDE
++            && other.share == 0.5
++        {
++            agent.share = 1.0 - other.share;
++        }
+         self.set_focus(focus.min(self.cols.len().saturating_sub(1)));
+     }
+
+diff --git a/desktop/src/shell/strip_beside.rs b/desktop/src/shell/strip_beside.rs
+index 3935871..dd19c37 100644
+--- a/desktop/src/shell/strip_beside.rs
++++ b/desktop/src/shell/strip_beside.rs
+@@ -1,5 +1,5 @@
+ //! Columns brought beside the focused one (iter-864 `make_room_beside_agent`, the drawer's
+-//! `SummonShell`): the whole-window agent column narrows to ⅔ so both stay in view.
++//! `SummonShell`): the agent makes room for the incoming column.
+
+ use super::{AGENT_BESIDE, ColId, Strip};
+
+@@ -7,10 +7,9 @@ use super::{AGENT_BESIDE, ColId, Strip};
+ const LONE_BESIDE: f32 = 0.5;
+
+ impl Strip {
+-    /// From the whole-window agent column, narrows it to ⅔ first; a bare window's lone column
+-    /// the window wide goes to half, so the new one beside it is in view too (it scrolled half
+-    /// off the stage and faded out).
+-    pub(super) fn make_room(&mut self) {
++    /// Fit the neighbour beside a full-width agent while respecting its minimum.
++    /// Existing user-selected widths stay in place.
++    pub(super) fn make_room(&mut self, share: f32) {
+         if let [lone] = &mut self.cols[..]
+             && !self.agent
+             && (lone.max || lone.share > 0.999)
+@@ -24,7 +23,7 @@ impl Strip {
+         let agent = &mut self.cols[0];
+         if agent.max || agent.share > 0.999 {
+             agent.max = false;
+-            agent.share = AGENT_BESIDE;
++            agent.share = (1.0 - share).clamp(super::AGENT_MIN, AGENT_BESIDE);
+             self.view = 0.0;
+         }
+     }
+@@ -39,7 +38,7 @@ impl Strip {
+         let Some(at) = self.cols.iter().position(|c| c.id == id) else {
+             return;
+         };
+-        self.make_room();
++        self.make_room(self.cols[at].share);
+         let col = self.cols.remove(at);
+         let f = self.cols.iter().position(|c| c.id == from).unwrap_or(0);
+         self.cols.insert(f + 1, col);
+@@ -87,6 +86,6 @@ mod tests {
+         s.apply(super::super::Action::Maximise);
+         s.bring_beside(a);
+         let agent = s.widths()[0];
+-        assert!(!agent.2 && (agent.1 - 2.0 / 3.0).abs() < 1e-3, "{agent:?}");
++        assert_eq!((agent.1, agent.2), (0.5, false));
+     }
+ }
+diff --git a/desktop/src/shell/strip_tests.rs b/desktop/src/shell/strip_tests.rs
+index d49dbf4..bc0b4c9 100644
+--- a/desktop/src/shell/strip_tests.rs
++++ b/desktop/src/shell/strip_tests.rs
+@@ -163,16 +163,16 @@ fn the_strip_scrolls_just_enough_to_show_the_focus() {
+     let placed = xs(&mut s);
+     assert_eq!((placed[1].0, placed[1].1), (1, 0.0));
+     assert_eq!(placed[2].1, half + GAP);
+-    // the agent column, ⅔ since the first column opened beside it
++    // The agent and its first neighbour fit together.
+     s.apply(FocusLeft);
+-    assert_eq!(xs(&mut s)[0], (AGENT, 0.0, 2.0 / 3.0 * (VP + GAP) - GAP));
++    assert_eq!(xs(&mut s)[0], (AGENT, 0.0, half));
+ }
+
+ #[test]
+ fn a_short_strip_never_scrolls() {
+     let mut s = strip(1);
+     s.apply(FocusLeft);
+-    s.apply(WidthPreset);
++    s.apply(Narrower);
+     s.focus(1);
+     assert_eq!(xs(&mut s)[0].1, 0.0);
+ }
+@@ -182,7 +182,7 @@ fn a_column_opened_from_the_whole_window_agent_makes_room() {
+     let third = 1.0 / 3.0;
+     // (agent's share before, opened from the agent, agent's share after)
+     for (before, from_agent, after) in [
+-        (1.0, true, 2.0 / 3.0),
++        (1.0, true, 0.5),
+         (0.5, true, 0.5),
+         (1.0, false, 1.0),
+         (third, true, third),
+@@ -200,7 +200,7 @@ fn a_column_opened_from_the_whole_window_agent_makes_room() {
+     s.apply(Maximise);
+     s.open(0.5);
+     assert!(!s.cols[0].max);
+-    assert_eq!(xs(&mut s)[0].1, -(7.0 / 6.0 * (VP + GAP) - GAP - VP));
++    assert_eq!(xs(&mut s)[0].1, 0.0);
+ }
+
+ #[test]
+@@ -247,3 +247,34 @@ fn a_second_column_beside_a_bare_window_s_lone_one_keeps_both_in_view() {
+     }
+     assert_eq!(s.widths(), vec![(shell, 0.5, false), (next, 0.5, false)]);
+ }
++
++#[test]
++fn new_and_restored_agent_browser_pairs_fit_with_either_focus() {
++    for restore in [false, true] {
++        let mut s = Strip::default();
++        let browser = s.open(0.5);
++        if restore {
++            s.set_widths(&[(2.0 / 3.0, false), (0.5, false)], 0);
++        }
++        for id in [AGENT, browser, AGENT] {
++            s.focus(id);
++            for (vp, gap) in [(VP, GAP), (3712.0, 20.0)] {
++                let placed = s.place(vp, gap);
++                assert_eq!(s.views.shown, 2);
++                assert_eq!(placed[0].x, 0.0);
++                assert_eq!(placed[0].w + gap, placed[1].x);
++                assert_eq!(placed[1].x + placed[1].w, vp);
++            }
++        }
++    }
++}
++
++#[test]
++fn a_third_wide_neighbour_and_custom_saved_widths_still_fit() {
++    let mut s = Strip::default();
++    s.open(1.0 / 3.0);
++    assert!((s.widths()[0].1 - 2.0 / 3.0).abs() < 0.001);
++    s.set_widths(&[(0.6, false), (0.4, false)], 0);
++    assert_eq!(s.widths()[0].1, 0.6);
++    assert_eq!(s.widths()[1].1, 0.4);
++}
