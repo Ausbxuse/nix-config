@@ -1,0 +1,238 @@
+diff --git a/browser-host/src/cmds.rs b/browser-host/src/cmds.rs
+index b2df0bb..d382459 100644
+--- a/browser-host/src/cmds.rs
++++ b/browser-host/src/cmds.rs
+@@ -12,27 +12,7 @@ use super::*;
+ /// OnVirtualKeyboardRequested does not fire for keyboard/mouse focus on Linux.
+ pub(crate) fn focus_js() -> String {
+     let r = wire::js_string(wire::REPLY);
+-    format!(
+-        "(function(){{if(window.__vfocus)return;window.__vfocus=1;const R={r};\
+-pub(crate) const ed=e=>{{if(!e)return false;if(e.isContentEditable)return true;const t=e.tagName;\
+-if(t==='TEXTAREA')return !e.readOnly&&!e.disabled;\
+-if(t==='INPUT'){{const ty=(e.type||'text').toLowerCase();return !['button','submit','reset','checkbox','radio','range','color','file','image','hidden'].includes(ty)&&!e.readOnly&&!e.disabled;}}\
+-return false;}};\
+-let last=null;const rep=()=>{{const v=ed(document.activeElement);if(v!==last){{last=v;console.log(R+'edit\\n'+(v?'1':'0'));}}}};\
+-pub(crate) const nov=m=>{{if(!m||!m.error||m.error.code!==4)return;const u=m.currentSrc||m.src;if(u&&/^(https?|file):/.test(u)&&m.__vnov!==u){{m.__vnov=u;console.log(R+'novideo\\n'+u);}}}};\
+-pub(crate) const nova=()=>document.querySelectorAll('video,audio').forEach(nov);\
+-document.addEventListener('error',e=>{{const t=e.target;nov(t&&t.tagName==='SOURCE'?t.parentElement:t);}},true);\
+-nova();setTimeout(nova,1000);setTimeout(nova,3000);\
+-pub(crate) const cp=s=>{{if(s)console.log(R+'copy\\n'+s);}};let pend=null;\
+-pub(crate) const sel=()=>{{const a=document.activeElement;if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA')&&typeof a.selectionStart==='number')return a.value.substring(a.selectionStart,a.selectionEnd);return String(window.getSelection()||'');}};\
+-pub(crate) const oncp=()=>{{pend=sel();setTimeout(()=>{{const s=pend;pend=null;cp(s);}},0);}};\
+-pub(crate) const late=e=>{{if(e.defaultPrevented&&e.clipboardData){{const d=e.clipboardData.getData('text/plain');if(d)pend=d;}}}};\
+-for(const k of ['copy','cut']){{document.addEventListener(k,oncp,true);window.addEventListener(k,late,false);}}\
+-pub(crate) const C=navigator.clipboard;if(C){{const wt=C.writeText&&C.writeText.bind(C),w=C.write&&C.write.bind(C);\
+-if(wt)C.writeText=t=>{{cp(String(t));return wt(t).catch(()=>{{}});}};\
+-if(w)C.write=items=>{{try{{for(const i of items)if(i.types.includes('text/plain'))i.getType('text/plain').then(b=>b.text()).then(cp);}}catch(_){{}}return w(items).catch(()=>{{}});}};}}\
+-document.addEventListener('focusin',rep,true);document.addEventListener('focusout',()=>setTimeout(rep,0),true);rep();}})();"
+-    )
++    format!("{}({r});", include_str!("focus.js"))
+ }
+
+ // ---------------------------------------------------------------------------
+@@ -179,6 +159,28 @@ pub(crate) fn run_page_cmd(c: Cmd) {
+     }
+ }
+
++/// Linux CEF derives KeyboardEvent.code from the XKB keycode. The wire
++/// carries Windows virtual keys, so use their standard US keyboard positions.
++fn native_key(vk: i32) -> i32 {
++    match vk {
++        0x08 => 22, 0x09 => 23, 0x0d => 36, 0x10 => 50, 0x11 => 37, 0x12 => 64,
++        0x1b => 9, 0x20 => 65,
++        // PageUp, PageDown, End, Home, Left, Up, Right, Down
++        0x21..=0x28 => [112, 117, 115, 110, 113, 111, 114, 116][(vk - 0x21) as usize],
++        0x2d => 118, 0x2e => 119,
++        0x30 => 19, 0x31..=0x39 => 10 + vk - 0x31,
++        0x41..=0x5a => [
++            38, 56, 54, 40, 26, 41, 42, 43, 31, 44, 45, 46, 58,
++            57, 32, 33, 24, 27, 39, 28, 30, 55, 25, 53, 29, 52,
++        ][(vk - 0x41) as usize],
++        0x70..=0x79 => 67 + vk - 0x70, 0x7a..=0x7b => 95 + vk - 0x7a,
++        0x7c..=0x87 => 191 + vk - 0x7c,
++        0xba..=0xc0 => [47, 21, 59, 20, 60, 61, 49][(vk - 0xba) as usize],
++        0xdb..=0xde => [34, 51, 35, 48][(vk - 0xdb) as usize],
++        _ => 0,
++    }
++}
++
+ /// Keys, mouse, wheel and input-method text.
+ pub(crate) fn run_input_cmd(c: Cmd) {
+     match c {
+@@ -193,7 +195,7 @@ pub(crate) fn run_input_cmd(c: Cmd) {
+                 type_,
+                 modifiers: mods,
+                 windows_key_code: code,
+-                native_key_code: 0,
++                native_key_code: native_key(code),
+                 is_system_key: 0,
+                 character: ch,
+                 unmodified_character: ch,
+diff --git a/browser-host/src/focus.js b/browser-host/src/focus.js
+new file mode 100644
+index 0000000..d7fbe60
+--- /dev/null
++++ b/browser-host/src/focus.js
+@@ -0,0 +1,106 @@
++(reply => {
++    if (window.__vfocus) return;
++    window.__vfocus = true;
++
++    // Inactive subframes must not turn page shortcuts back on while the user types.
++    function editable(el) {
++        if (!el) return false;
++        if (el.isContentEditable) return true;
++        if (el.readOnly || el.disabled) return false;
++        if (el.tagName === "TEXTAREA") return true;
++        if (el.tagName !== "INPUT") return false;
++        return !["button", "submit", "reset", "checkbox", "radio", "range", "color",
++                 "file", "image", "hidden"].includes(el.type);
++    }
++
++    function active() {
++        let el = document.activeElement;
++        while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
++        return el;
++    }
++
++    let last;
++    function report() {
++        const el = active();
++        // A child frame reports its own focus.
++        if (el?.tagName === "IFRAME" || (window !== top && !document.hasFocus())) {
++            last = undefined;
++            return;
++        }
++        const on = editable(el);
++        if (on !== last) console.log(reply + "edit\n" + (on ? "1" : "0"));
++        last = on;
++    }
++    document.addEventListener("focusin", report, true);
++    document.addEventListener("focusout", () => setTimeout(report, 0), true);
++    report();
++
++    // Escape leaves an ordinary field. A page may consume it or move focus
++    // (e.g. from its search box back to a keyboard navigation input).
++    window.addEventListener("keydown", e => {
++        if (e.key !== "Escape" || e.isComposing || e.defaultPrevented) return;
++        const field = active();
++        if (editable(field) && e.composedPath().includes(field)) {
++            field.blur();
++            report();
++        }
++    });
++
++    function failedMedia(m) {
++        if (m?.error?.code !== 4) return;
++        const url = m.currentSrc || m.src;
++        if (url && /^(https?|file):/.test(url) && m.__vnov !== url) {
++            m.__vnov = url;
++            console.log(reply + "novideo\n" + url);
++        }
++    }
++    const scan = () => document.querySelectorAll("video,audio").forEach(failedMedia);
++    document.addEventListener("error", e => {
++        const t = e.target;
++        failedMedia(t?.tagName === "SOURCE" ? t.parentElement : t);
++    }, true);
++    scan();
++    setTimeout(scan, 1000);
++    setTimeout(scan, 3000);
++
++    function copy(text) {
++        if (text) console.log(reply + "copy\n" + text);
++    }
++    function selection() {
++        const a = active();
++        if (["INPUT", "TEXTAREA"].includes(a?.tagName) && typeof a.selectionStart === "number")
++            return a.value.substring(a.selectionStart, a.selectionEnd);
++        return String(window.getSelection() || "");
++    }
++    let pending;
++    for (const k of ["copy", "cut"]) {
++        document.addEventListener(k, () => {
++            pending = selection();
++            setTimeout(() => { copy(pending); pending = null; }, 0);
++        }, true);
++        window.addEventListener(k, e => {
++            if (e.defaultPrevented && e.clipboardData)
++                pending = e.clipboardData.getData("text/plain") || pending;
++        });
++    }
++    const c = navigator.clipboard;
++    if (c?.writeText) {
++        const writeText = c.writeText.bind(c);
++        c.writeText = text => {
++            copy(String(text));
++            return writeText(text).catch(() => {});
++        };
++    }
++    if (c?.write) {
++        const write = c.write.bind(c);
++        c.write = items => {
++            try {
++                for (const item of items) {
++                    if (item.types.includes("text/plain"))
++                        item.getType("text/plain").then(blob => blob.text()).then(copy);
++                }
++            } catch {}
++            return write(items).catch(() => {});
++        };
++    }
++})
+diff --git a/browser-host/src/handlers.rs b/browser-host/src/handlers.rs
+index 9a0a964..a45a13a 100644
+--- a/browser-host/src/handlers.rs
++++ b/browser-host/src/handlers.rs
+@@ -146,6 +146,13 @@ wrap_load_handler! {
+             });
+         }
+
++        // Unlike loading_state_change this excludes history and fragment updates.
++        fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition: TransitionType) {
++            if frame.is_some_and(|f| f.is_main() != 0) {
++                emit(Event::Editable { id: self.h.id, on: false });
++            }
++        }
++
+         /// Every frame that loads gets the focus tracker (`Event::Editable`).
+         fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _http_status_code: ::std::os::raw::c_int) {
+             if let Some(f) = frame {
+diff --git a/browser-host/src/platform.rs b/browser-host/src/platform.rs
+index f6846e3..35425b3 100644
+--- a/browser-host/src/platform.rs
++++ b/browser-host/src/platform.rs
+@@ -78,7 +78,7 @@ pub(crate) fn pin_igpu() {
+ /// NVIDIA one resumes the dGPU (+14 W) even though everything then runs on the iGPU:
+ /// with `--use-angle=gl-egl` the GPU process opened renderD129/card1 four times at
+ /// each start (strace, 2026-12-07). The host runs in its own user+mount namespace
+-/// (Chromium's sandbox nests inside) where every non-Intel DRM node is `/dev/null`.
++/// (Chromium's sandbox nests inside) where DRM nodes outside the selected iGPU vendor are `/dev/null`.
+ /// Needs unprivileged user namespaces, else it does nothing. VALERIE_BROWSER_HIDE_DGPU=0
+ /// turns it off. Must run before any thread exists.
+ pub(crate) fn hide_dgpu() {
+@@ -86,6 +86,12 @@ pub(crate) fn hide_dgpu() {
+         return;
+     }
+     let Ok(rd) = std::fs::read_dir("/dev/dri") else { return };
++    // Default to Intel as on the laptops. AMD APU hosts can keep their
++    // integrated GPU available without also exposing a discrete NVIDIA GPU.
++    let keep = match std::env::var("VALERIE_BROWSER_IGPU_VENDOR").as_deref() {
++        Ok("amd") => "0x1002",
++        _ => "0x8086",
++    };
+     let mut hide: Vec<(PathBuf, String)> = Vec::new();
+     for e in rd.flatten() {
+         let name = e.file_name().to_string_lossy().to_string();
+@@ -101,8 +107,8 @@ pub(crate) fn hide_dgpu() {
+         // glibc's major/minor
+         let (maj, min) = (((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff), (rdev & 0xff) | ((rdev >> 12) & !0xff));
+         let vendor = std::fs::read_to_string(format!("/sys/dev/char/{maj}:{min}/device/vendor")).unwrap_or_default();
+-        // keep Intel (0x8086); an unreadable vendor is left alone
+-        if !vendor.trim().is_empty() && vendor.trim() != "0x8086" {
++        // an unreadable vendor is left alone
++        if !vendor.trim().is_empty() && vendor.trim() != keep {
+             hide.push((e.path(), vendor.trim().to_string()));
+         }
+     }

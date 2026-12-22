@@ -1,0 +1,58 @@
+diff --git a/browser-host/src/app.rs b/browser-host/src/app.rs
+index 9c94594..0fb6495 100644
+--- a/browser-host/src/app.rs
++++ b/browser-host/src/app.rs
+@@ -115,6 +115,31 @@ pub(crate) fn cef_dir() -> Option<PathBuf> {
+ /// not 60; CEF 151 has no upper limit with shared textures.
+ pub(crate) const MAX_FPS: i32 = 240;
+ 
++/// `VALERIE_BROWSER_FPS` lowers that cap. A page that plays a video at 240 fps keeps a small GPU
++/// too busy to draw what a key changed.
++pub(crate) fn max_fps() -> i32 {
++    fps_from(std::env::var("VALERIE_BROWSER_FPS").ok().as_deref())
++}
++
++fn fps_from(v: Option<&str>) -> i32 {
++    v.and_then(|v| v.parse().ok())
++        .map_or(MAX_FPS, |n: i32| n.clamp(1, MAX_FPS))
++}
++
++#[cfg(test)]
++mod fps_tests {
++    use super::*;
++
++    #[test]
++    fn the_cap_can_be_lowered_but_not_raised() {
++        assert_eq!(fps_from(None), MAX_FPS);
++        assert_eq!(fps_from(Some("60")), 60);
++        assert_eq!(fps_from(Some("0")), 1);
++        assert_eq!(fps_from(Some("999")), MAX_FPS);
++        assert_eq!(fps_from(Some("fast")), MAX_FPS);
++    }
++}
++
+ /// The switch that keeps wheel (and so `j`/`k`) scrolling animated in every ozone backend.
+ pub(crate) const SMOOTH_SCROLL_SWITCH: &str = "enable-smooth-scrolling";
+ 
+diff --git a/browser-host/src/cmds.rs b/browser-host/src/cmds.rs
+index a028a5d..10ae8b7 100644
+--- a/browser-host/src/cmds.rs
++++ b/browser-host/src/cmds.rs
+@@ -100,7 +100,7 @@ pub(crate) fn run_cmd(c: Cmd) {
+             };
+             // opaque white under pages that paint no background (CEF's OSR default
+             // is transparent, which would show valerie's glass through them)
+-            let settings = BrowserSettings { windowless_frame_rate: MAX_FPS, background_color: 0xFFFF_FFFF, ..Default::default() };
++            let settings = BrowserSettings { windowless_frame_rate: max_fps(), background_color: 0xFFFF_FFFF, ..Default::default() };
+             let url = wire::normalize_url(&url);
+             match browser_host_create_browser_sync(
+                 Some(&info),
+@@ -154,7 +154,7 @@ pub(crate) fn run_page_cmd(c: Cmd) {
+         Cmd::Close { id } => with_host(id, |_, host, _| host.close_browser(1)),
+         Cmd::Focus { id, on } => with_host(id, |_, host, _| host.set_focus(on as _)),
+         Cmd::Hidden { id, hidden } => with_host(id, |_, host, _| host.was_hidden(hidden as _)),
+-        Cmd::Rate { id, fps } => with_host(id, |_, host, _| host.set_windowless_frame_rate(fps.clamp(1, MAX_FPS as u32) as _)),
++        Cmd::Rate { id, fps } => with_host(id, |_, host, _| host.set_windowless_frame_rate(fps.clamp(1, max_fps() as u32) as _)),
+         c => run_input_cmd(c),
+     }
+ }

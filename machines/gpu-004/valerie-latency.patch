@@ -1,0 +1,561 @@
+diff --git a/desktop/src/browser/events.rs b/desktop/src/browser/events.rs
+index 92cf331..1133cbd 100644
+--- a/desktop/src/browser/events.rs
++++ b/desktop/src/browser/events.rs
+@@ -1,6 +1,8 @@
+ //! What the host reports, kept in the tab it is about: frames, address, title, icon, loading,
+ //! find's count, script replies, and new tabs a page asks for (Ctrl-click: the system's browser).
+ 
++use std::time::Duration;
++
+ use browser_wire::{Cmd, Event, Id, unhex};
+ use gpui::{ClipboardItem, Context, Image, ImageFormat};
+ 
+@@ -9,6 +11,19 @@ use super::page::Page;
+ use super::places::{Places, now_secs};
+ use super::view::BrowserView;
+ 
++/// How long a new address, title, icon or loading state waits for the page's own frame.
++const WITH_FRAME: Duration = Duration::from_millis(100);
++
++/// The page reports these just before it paints what a key did (a list that keeps its place in
++/// the address does so on every `j`). Drawn at once, they put a frame or two in front of that one.
++fn can_wait(m: &Msg) -> bool {
++    use Event as E;
++    matches!(
++        m,
++        Msg::Event(E::Url { .. } | E::Title { .. } | E::Loading { .. } | E::Favicon { .. })
++    )
++}
++
+ impl BrowserView {
+     /// A new page in the host for `url`, its events routed into it (opened at the next paint
+     /// while active, or by `tabs` in the background).
+@@ -51,14 +66,27 @@ impl BrowserView {
+         cx: &mut Context<Self>,
+     ) {
+         let mut msg = Some(msg);
++        let mut wait = true;
+         while let Some(m) = msg.take().or_else(|| more.try_recv().ok()) {
++            wait &= can_wait(&m);
+             match m {
+                 Msg::Exited(why) => return self.stopped(why, cx),
+                 Msg::Frame { image, .. } => self.page_mut(id).map(|p| p.set_frame(Some(image), cx)),
+                 Msg::Event(e) => self.on_event(id, e, cx),
+             };
+         }
+-        cx.notify();
++        if !wait {
++            self.late = None;
++            cx.notify();
++        } else if self.late.is_none() {
++            self.late = Some(cx.spawn(async move |this, cx| {
++                cx.background_executor().timer(WITH_FRAME).await;
++                let _ = this.update(cx, |v, cx| {
++                    v.late = None;
++                    cx.notify();
++                });
++            }));
++        }
+     }
+ 
+     fn on_event(&mut self, id: Id, e: Event, cx: &mut Context<Self>) -> Option<()> {
+@@ -180,3 +208,16 @@ fn open_in_player(url: &str) -> String {
+     }
+     "no player found (mpv, xdg-open)".into()
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_what_the_header_and_tabs_show_waits_for_a_frame() {
++        let (id, url) = (1, String::new());
++        assert!(can_wait(&Msg::Event(Event::Url { id, url })));
++        assert!(!can_wait(&Msg::Event(Event::Editable { id, on: true })));
++        assert!(!can_wait(&Msg::Exited(String::new())));
++    }
++}
+diff --git a/desktop/src/browser/keyboard.rs b/desktop/src/browser/keyboard.rs
+index 54ba5c8..501c987 100644
+--- a/desktop/src/browser/keyboard.rs
++++ b/desktop/src/browser/keyboard.rs
+@@ -34,10 +34,9 @@ impl BrowserView {
+             }
+             return;
+         }
+-        if !self.chord(ks, cx) {
+-            self.page_key(ks, cx);
++        if self.chord(ks, cx) || self.page_key(ks, cx) {
++            cx.notify();
+         }
+-        cx.notify();
+     }
+ 
+     fn field_key(&mut self, ks: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
+@@ -93,7 +92,10 @@ impl BrowserView {
+         true
+     }
+ 
+-    fn page_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
++    /// True when the key changed something the column itself draws. For one that only the page
++    /// acts on, a frame here would show nothing new, and the page's own, a few ms behind, would
++    /// wait until that one had reached the screen.
++    fn page_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+         let typed = ks
+             .key_char
+             .as_deref()
+@@ -107,14 +109,19 @@ impl BrowserView {
+                 }
+                 _ => {}
+             }
+-            return;
++            return true;
+         }
+         if self.tab.editable {
+             self.send_key(ks);
+-            return;
++            return false;
+         }
+         let v = self.vim.feed(typed, ks.modifiers.control);
++        let page_only = matches!(
++            v,
++            Vim::Pass | Vim::Lines(_) | Vim::Columns(_) | Vim::Half(_) | Vim::Top | Vim::Bottom
++        );
+         self.vim_key(v, ks, cx);
++        !page_only
+     }
+ 
+     fn vim_key(&mut self, v: Vim, ks: &Keystroke, cx: &mut Context<Self>) {
+diff --git a/desktop/src/browser/view.rs b/desktop/src/browser/view.rs
+index 696f47b..4e47fa2 100644
+--- a/desktop/src/browser/view.rs
++++ b/desktop/src/browser/view.rs
+@@ -51,6 +51,8 @@ pub struct BrowserView {
+     pub(super) field: Option<Field>,
+     /// A passing note in the page's corner (`Ctrl-d`'s "bookmarked …").
+     pub(super) note: Copied,
++    /// The draw owed for news that waits for the page's next frame (events.rs).
++    pub(super) late: Option<gpui::Task<()>>,
+ }
+ 
+ impl BrowserView {
+@@ -81,6 +83,7 @@ impl BrowserView {
+             ime: PageIme::default(),
+             field: Some(Field::address("", false)),
+             note: Copied::default(),
++            late: None,
+         }
+     }
+ 
+diff --git a/nix/gpui.patch b/nix/gpui.patch
+index 3dec8de..ff5bc38 100644
+--- a/nix/gpui.patch
++++ b/nix/gpui.patch
+@@ -4068,10 +4068,10 @@ index 0000000..3f562e5
+ +}
+ diff --git a/crates/gpui_wgpu/src/damage.rs b/crates/gpui_wgpu/src/damage.rs
+ new file mode 100644
+-index 0000000..486a412
++index 0000000..107ce28
+ --- /dev/null
+ +++ b/crates/gpui_wgpu/src/damage.rs
+-@@ -0,0 +1,347 @@
++@@ -0,0 +1,359 @@
+ +//! valerie: what changed on screen since the last frame, as a few rectangles of device pixels.
+ +//!
+ +//! The window is cut into square tiles. Each tile gets a hash of every primitive that draws into
+@@ -4177,7 +4177,9 @@ index 0000000..486a412
+ +                }
+ +                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+ +                    let k = 7 ^ u64::from(texture_id.index) << 8;
+-+                    self.add_all(&scene.polychrome_sprites[range], k);
+++                    for s in &scene.polychrome_sprites[range] {
+++                        self.add(s.drawn(), k, &sprite_bytes(s));
+++                    }
+ +                }
+ +                // not drawn on Linux (macOS only)
+ +                PrimitiveBatch::Surfaces(_) => {}
+@@ -4406,6 +4408,16 @@ index 0000000..486a412
+ +    mix(h, hash_bytes(0, unsafe { whole(&p.content_mask) }))
+ +}
+ +
+++/// A picture's bytes past its order. `grayscale` is a bool before three bytes of padding, which
+++/// hold whatever was there: hashed, they damaged pictures that had not changed.
+++fn sprite_bytes(s: &PolychromeSprite) -> Vec<u8> {
+++    let from = std::mem::offset_of!(PolychromeSprite, opacity);
+++    let mut bytes = vec![u8::from(s.grayscale)];
+++    // Safety: `#[repr(C)]`, with no padding from `opacity` on.
+++    bytes.extend_from_slice(unsafe { &whole(s)[from..] });
+++    bytes
+++}
+++
+ +/// The bytes of a `#[repr(C)]` value.
+ +///
+ +/// Safety: `T` is `#[repr(C)]` plain data (as the renderer uploads it).
+@@ -4990,49 +5002,74 @@ index 0000000..445ced0
+ +    })
+ +}
+ diff --git a/crates/gpui_wgpu/src/wgpu_atlas.rs b/crates/gpui_wgpu/src/wgpu_atlas.rs
+-index 4c2c6ab..06d7ec3 100644
++index 4c2c6ab..ebd0e07 100644
+ --- a/crates/gpui_wgpu/src/wgpu_atlas.rs
+ +++ b/crates/gpui_wgpu/src/wgpu_atlas.rs
+-@@ -37,6 +37,8 @@ struct WgpuAtlasState {
++@@ -37,6 +37,9 @@ struct WgpuAtlasState {
+      storage: WgpuAtlasStorage,
+      tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+      pending_uploads: Vec<PendingUpload>,
+-+    /// valerie: tiles removed so far; a removed tile's place may come back with other pixels
+-+    removals: u64,
+++    /// valerie: the next tile's id, never reused: a removed tile's place comes back with other
+++    /// pixels, and a renderer keeping its last frame (damage.rs) tells them apart by it.
+++    next_tile: u32,
+  }
+  
+  pub struct WgpuTextureInfo {
+-@@ -58,6 +60,7 @@ impl WgpuAtlas {
++@@ -58,6 +61,7 @@ impl WgpuAtlas {
+              storage: WgpuAtlasStorage::default(),
+              tiles_by_key: Default::default(),
+              pending_uploads: Vec::new(),
+-+            removals: 0,
+++            next_tile: 0,
+          }))
+      }
+  
+-@@ -69,6 +72,12 @@ impl WgpuAtlas {
+-         )
++@@ -109,9 +113,11 @@ impl PlatformAtlas for WgpuAtlas {
++             let Some((size, bytes)) = build()? else {
++                 return Ok(None);
++             };
++-            let tile = lock
+++            let mut tile = lock
++                 .allocate(size, key.texture_kind())
++                 .context("failed to allocate")?;
+++            tile.tile_id = gpui::TileId(lock.next_tile);
+++            lock.next_tile = lock.next_tile.wrapping_add(1);
++             lock.upload_texture(tile.texture_id, tile.bounds, &bytes);
++             lock.tiles_by_key.insert(key.clone(), tile.clone());
++             Ok(Some(tile))
++@@ -452,6 +458,31 @@ mod tests {
++         Ok(())
+      }
+  
+-+    /// valerie: how many tiles were removed so far (a renderer keeping its last frame redraws it
+-+    /// whole when this moves).
+-+    pub fn removals(&self) -> u64 {
+-+        self.0.lock().removals
+++    /// valerie: the damage tracker sees new pixels only through the tile (damage.rs).
+++    #[test]
+++    fn a_removed_tiles_place_comes_back_under_another_id() -> anyhow::Result<()> {
+++        let (device, queue) = test_device_and_queue()?;
+++        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+++        let size = Size {
+++            width: DevicePixels(1),
+++            height: DevicePixels(1),
+++        };
+++        let tile = |id| {
+++            let key = AtlasKey::Image(RenderImageParams {
+++                image_id: ImageId(id),
+++                frame_index: 0,
+++            });
+++            let mut build = || Ok(Some((size, Cow::Owned(vec![0, 0, 0, 255]))));
+++            let tile = atlas.get_or_insert_with(&key, &mut build);
+++            atlas.remove(&key);
+++            tile.map(|t| t.expect("tile should be created"))
+++        };
+++        let (a, b) = (tile(1)?, tile(2)?);
+++        assert_eq!((a.texture_id, a.bounds), (b.texture_id, b.bounds));
+++        assert_ne!(a.tile_id, b.tile_id);
+++        Ok(())
+ +    }
+ +
+-     pub fn before_frame(&self) {
+-         let mut lock = self.0.lock();
+-         lock.flush_uploads();
+-@@ -120,6 +129,7 @@ impl PlatformAtlas for WgpuAtlas {
+- 
+-     fn remove(&self, key: &AtlasKey) {
+-         let mut lock = self.0.lock();
+-+        lock.removals += 1;
+- 
+-         let Some(id) = lock.tiles_by_key.remove(key).map(|tile| tile.texture_id) else {
+-             return;
++     #[test]
++     fn swizzle_upload_data_preserves_bgra_uploads() {
++         let input = vec![0x10, 0x20, 0x30, 0x40];
+ diff --git a/crates/gpui_wgpu/src/wgpu_renderer.rs b/crates/gpui_wgpu/src/wgpu_renderer.rs
+-index c38de02..40a82c4 100644
++index c38de02..a0db42e 100644
+ --- a/crates/gpui_wgpu/src/wgpu_renderer.rs
+ +++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+ @@ -1,4 +1,7 @@
+@@ -5088,7 +5125,7 @@ index c38de02..40a82c4 100644
+  }
+  
+  pub struct WgpuRenderer {
+-@@ -146,8 +160,37 @@ pub struct WgpuRenderer {
++@@ -146,8 +160,35 @@ pub struct WgpuRenderer {
+      failed_frame_count: u32,
+      device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+      surface_configured: bool,
+@@ -5102,8 +5139,6 @@ index c38de02..40a82c4 100644
+ +    /// batch was a copy per batch on the GPU (40 a frame, 0.8 ms on an Intel Arc).
+ +    staged: RefCell<Vec<u8>>,
+ +    bindings: RefCell<[std::collections::HashMap<BindingKey, wgpu::BindGroup>; 2]>,
+-+    /// The atlas' removals seen: a removed tile's place can come back with other pixels.
+-+    atlas_removals: u64,
+ +    /// Frames drawn (`VALERIE_DAMAGE_VERIFY` checks every tenth).
+ +    frames: u64,
+ +    /// valerie: where path batches are rasterized: only as large as the part of a batch drawn
+@@ -5126,7 +5161,7 @@ index c38de02..40a82c4 100644
+  impl WgpuRenderer {
+      fn resources(&self) -> &WgpuResources {
+          self.resources
+-@@ -318,8 +361,13 @@ impl WgpuRenderer {
++@@ -318,8 +359,13 @@ impl WgpuRenderer {
+              );
+          }
+  
+@@ -5141,7 +5176,7 @@ index c38de02..40a82c4 100644
+              format: surface_format,
+              width: clamped_width.max(1),
+              height: clamped_height.max(1),
+-@@ -442,6 +490,7 @@ impl WgpuRenderer {
++@@ -442,6 +488,7 @@ impl WgpuRenderer {
+              bind_group_layouts,
+              atlas_sampler,
+              globals_buffer,
+@@ -5149,7 +5184,7 @@ index c38de02..40a82c4 100644
+              globals_bind_group,
+              path_globals_bind_group,
+              instance_buffer,
+-@@ -449,8 +498,7 @@ impl WgpuRenderer {
++@@ -449,8 +496,7 @@ impl WgpuRenderer {
+              // This avoids panics when the device/surface is in an invalid state during initialization.
+              path_intermediate_texture: None,
+              path_intermediate_view: None,
+@@ -5159,7 +5194,7 @@ index c38de02..40a82c4 100644
+          };
+  
+          Ok(Self {
+-@@ -473,6 +521,14 @@ impl WgpuRenderer {
++@@ -473,6 +519,13 @@ impl WgpuRenderer {
+              last_error,
+              failed_frame_count: 0,
+              device_lost: context.device_lost_flag(),
+@@ -5168,13 +5203,12 @@ index c38de02..40a82c4 100644
+ +            scissors: RefCell::new(Vec::new()),
+ +            staged: RefCell::new(Vec::new()),
+ +            bindings: Default::default(),
+-+            atlas_removals: 0,
+ +            frames: 0,
+ +            small_paths: RefCell::new(None),
+              surface_configured: true,
+          })
+      }
+-@@ -893,41 +949,15 @@ impl WgpuRenderer {
++@@ -893,41 +946,15 @@ impl WgpuRenderer {
+              sample_count: 1,
+              dimension: wgpu::TextureDimension::D2,
+              format,
+@@ -5219,7 +5253,7 @@ index c38de02..40a82c4 100644
+      pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
+          let width = size.width.0 as u32;
+          let height = size.height.0 as u32;
+-@@ -962,9 +992,6 @@ impl WgpuRenderer {
++@@ -962,9 +989,6 @@ impl WgpuRenderer {
+              if let Some(ref texture) = resources.path_intermediate_texture {
+                  texture.destroy();
+              }
+@@ -5229,7 +5263,7 @@ index c38de02..40a82c4 100644
+  
+              resources
+                  .surface
+-@@ -975,8 +1002,7 @@ impl WgpuRenderer {
++@@ -975,8 +999,7 @@ impl WgpuRenderer {
+              // panics when the device/surface is in an invalid state during resize.
+              resources.path_intermediate_texture = None;
+              resources.path_intermediate_view = None;
+@@ -5239,7 +5273,7 @@ index c38de02..40a82c4 100644
+          }
+      }
+  
+-@@ -988,24 +1014,73 @@ impl WgpuRenderer {
++@@ -988,24 +1011,73 @@ impl WgpuRenderer {
+          let format = self.surface_config.format;
+          let width = self.surface_config.width;
+          let height = self.surface_config.height;
+@@ -5325,7 +5359,7 @@ index c38de02..40a82c4 100644
+      }
+  
+      pub fn update_transparency(&mut self, transparent: bool) {
+-@@ -1017,6 +1092,7 @@ impl WgpuRenderer {
++@@ -1017,6 +1089,7 @@ impl WgpuRenderer {
+  
+          if new_alpha_mode != self.surface_config.alpha_mode {
+              self.surface_config.alpha_mode = new_alpha_mode;
+@@ -5333,7 +5367,7 @@ index c38de02..40a82c4 100644
+              let surface_config = self.surface_config.clone();
+              let path_sample_count = self.rendering_params.path_sample_count;
+              let dual_source_blending = self.dual_source_blending;
+-@@ -1064,7 +1140,30 @@ impl WgpuRenderer {
++@@ -1064,7 +1137,30 @@ impl WgpuRenderer {
+          self.max_texture_size
+      }
+  
+@@ -5364,7 +5398,7 @@ index c38de02..40a82c4 100644
+          // Bail out early if the surface has been unconfigured (e.g. during
+          // Android background/rotation transitions).  Attempting to acquire
+          // a texture from an unconfigured surface can block indefinitely on
+-@@ -1087,7 +1186,16 @@ impl WgpuRenderer {
++@@ -1087,6 +1183,10 @@ impl WgpuRenderer {
+              self.failed_frame_count = 0;
+          }
+  
+@@ -5373,15 +5407,9 @@ index c38de02..40a82c4 100644
+ +        bindings.swap(0, 1);
+ +        bindings[1].clear();
+          self.atlas.before_frame();
+-+        let removals = self.atlas.removals();
+-+        if removals != self.atlas_removals {
+-+            self.atlas_removals = removals;
+-+            self.damage.invalidate();
+-+        }
+  
+          let frame = match self.resources().surface.get_current_texture() {
+-             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+-@@ -1122,6 +1230,36 @@ impl WgpuRenderer {
++@@ -1122,6 +1222,36 @@ impl WgpuRenderer {
+          // Now that we know the surface is healthy, ensure intermediate textures exist
+          self.ensure_intermediate_textures();
+  
+@@ -5418,7 +5446,7 @@ index c38de02..40a82c4 100644
+          let frame_view = frame
+              .texture
+              .create_view(&wgpu::TextureViewDescriptor::default());
+-@@ -1153,7 +1291,10 @@ impl WgpuRenderer {
++@@ -1153,7 +1283,10 @@ impl WgpuRenderer {
+              ..globals
+          };
+  
+@@ -5430,7 +5458,7 @@ index c38de02..40a82c4 100644
+              let resources = self.resources();
+              resources.queue.write_buffer(
+                  &resources.globals_buffer,
+-@@ -1174,7 +1315,7 @@ impl WgpuRenderer {
++@@ -1174,7 +1307,7 @@ impl WgpuRenderer {
+  
+          loop {
+              let mut instance_offset: u64 = 0;
+@@ -5439,7 +5467,7 @@ index c38de02..40a82c4 100644
+  
+              let mut encoder =
+                  self.resources()
+-@@ -1183,109 +1324,70 @@ impl WgpuRenderer {
++@@ -1183,109 +1316,70 @@ impl WgpuRenderer {
+                          label: Some("main_encoder"),
+                      });
+  
+@@ -5610,7 +5638,7 @@ index c38de02..40a82c4 100644
+  
+              if overflow {
+                  drop(encoder);
+-@@ -1301,14 +1403,182 @@ impl WgpuRenderer {
++@@ -1301,14 +1395,182 @@ impl WgpuRenderer {
+                  continue;
+              }
+  
+@@ -5793,7 +5821,7 @@ index c38de02..40a82c4 100644
+      fn draw_quads(
+          &self,
+          quads: &[Quad],
+-@@ -1420,6 +1690,25 @@ impl WgpuRenderer {
++@@ -1420,6 +1682,25 @@ impl WgpuRenderer {
+          )
+      }
+  
+@@ -5819,7 +5847,7 @@ index c38de02..40a82c4 100644
+      fn draw_instances(
+          &self,
+          data: &[u8],
+-@@ -1435,20 +1724,22 @@ impl WgpuRenderer {
++@@ -1435,20 +1716,22 @@ impl WgpuRenderer {
+              return false;
+          };
+          let resources = self.resources();
+@@ -5853,7 +5881,7 @@ index c38de02..40a82c4 100644
+          true
+      }
+  
+-@@ -1468,30 +1759,32 @@ impl WgpuRenderer {
++@@ -1468,30 +1751,32 @@ impl WgpuRenderer {
+              return false;
+          };
+          let resources = self.resources();
+@@ -5907,7 +5935,7 @@ index c38de02..40a82c4 100644
+          true
+      }
+  
+-@@ -1543,17 +1836,151 @@ impl WgpuRenderer {
++@@ -1543,17 +1828,151 @@ impl WgpuRenderer {
+          )
+      }
+  
+@@ -6061,7 +6089,7 @@ index c38de02..40a82c4 100644
+                  st_position: v.st_position,
+                  color: path.color,
+                  bounds,
+-@@ -1583,14 +2010,16 @@ impl WgpuRenderer {
++@@ -1583,14 +2002,16 @@ impl WgpuRenderer {
+                  }],
+              });
+  
+@@ -6084,7 +6112,7 @@ index c38de02..40a82c4 100644
+          };
+  
+          {
+-@@ -1601,7 +2030,7 @@ impl WgpuRenderer {
++@@ -1601,7 +2022,7 @@ impl WgpuRenderer {
+                      resolve_target,
+                      ops: wgpu::Operations {
+                          load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+@@ -6093,7 +6121,7 @@ index c38de02..40a82c4 100644
+                      },
+                      depth_slice: None,
+                  })],
+-@@ -1610,11 +2039,26 @@ impl WgpuRenderer {
++@@ -1610,11 +2031,26 @@ impl WgpuRenderer {
+              });
+  
+              pass.set_pipeline(&resources.pipelines.path_rasterization);
+@@ -6121,7 +6149,7 @@ index c38de02..40a82c4 100644
+          true
+      }
+  
+-@@ -1641,10 +2085,10 @@ impl WgpuRenderer {
++@@ -1641,10 +2077,10 @@ impl WgpuRenderer {
+          if offset + size > self.instance_buffer_capacity {
+              return None;
+          }
+@@ -6136,7 +6164,7 @@ index c38de02..40a82c4 100644
+          *instance_offset = offset + size;
+          Some((offset, NonZeroU64::new(size).expect("size is at least 16")))
+      }
+-@@ -1670,8 +2114,7 @@ impl WgpuRenderer {
++@@ -1670,8 +2106,7 @@ impl WgpuRenderer {
+          if let Some(res) = self.resources.as_mut() {
+              res.path_intermediate_texture = None;
+              res.path_intermediate_view = None;
+@@ -6146,7 +6174,7 @@ index c38de02..40a82c4 100644
+          }
+      }
+  
+-@@ -1723,8 +2166,7 @@ impl WgpuRenderer {
++@@ -1723,8 +2158,7 @@ impl WgpuRenderer {
+              // Invalidate intermediate textures — they'll be recreated lazily.
+              res.path_intermediate_texture = None;
+              res.path_intermediate_view = None;

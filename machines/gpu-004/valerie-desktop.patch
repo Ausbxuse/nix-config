@@ -1,3 +1,34 @@
+diff --git a/desktop/src/agents/bubble.rs b/desktop/src/agents/bubble.rs
+index 3e6490e..6cefaa5 100644
+--- a/desktop/src/agents/bubble.rs
++++ b/desktop/src/agents/bubble.rs
+@@ -56,7 +56,7 @@ pub fn bubble(key: &str, text: &str, note: Option<&Note>, cx: &Ctx, sel: &Sel) -
+         .font_family(SANS)
+         .text_size(px(BUBBLE_FONT()))
+         .line_height(px(BUBBLE_LINE()))
+-        .child(selectable(text, sel, &theme.on_bubble()));
++        .child(selectable(key, text, sel, &theme.on_bubble()));
+     let under = match note {
+         None => copy_row(key, text, &group, cx, theme),
+         // the copy row's room: a bubble queued, then taken, keeps its height
+@@ -128,13 +128,16 @@ fn pencil(key: &str, on_edit: OnKey, t: &Theme) -> AnyElement {
+ }
+
+ /// The bubble's words, the whole of their unit.
+-fn selectable(text: &str, sel: &Sel, theme: &Theme) -> AnyElement {
++fn selectable(key: &str, text: &str, sel: &Sel, theme: &Theme) -> AnyElement {
+     let at = Some(At {
+         sel,
+         unit: 0,
+         base: 0,
+         total: text.len(),
+     });
++    if let Some(spans) = super::prose::linked_text(text) {
++        return super::prose_text::para_el(&spans, theme, &format!("bubble-{key}"), at);
++    }
+     let words = styled(text.to_owned(), Vec::new(), at, theme);
+     let layout = Laid::Text(words.layout().clone());
+     marked(words.into_any_element(), layout, at)
 diff --git a/desktop/src/agents/ended.rs b/desktop/src/agents/ended.rs
 index 5c6d939..e15d656 100644
 --- a/desktop/src/agents/ended.rs
@@ -30,6 +61,236 @@ index 57573f4..aa2af14 100644
                  match this.state.sent(outcome) {
                      Do::Send(id, text) => {
                          let (images, kept) = this.take_held(&text);
+diff --git a/desktop/src/agents/para_el.rs b/desktop/src/agents/para_el.rs
+index e6dd147..b59949b 100644
+--- a/desktop/src/agents/para_el.rs
++++ b/desktop/src/agents/para_el.rs
+@@ -1,6 +1,6 @@
+ //! The element a paragraph is: its spans measured in the style around it, wrapped to the width
+ //! it gets (`para`), and painted on each row's baseline: inline code smaller on a round tint,
+-//! formulas as pictures, the selection, links (a hand, underlined under the pointer, opened on a
++//! formulas as pictures, the selection, links (blue and underlined, opened on a
+ //! click but not at the end of a drag).
+
+ use std::cell::{Cell, RefCell};
+@@ -63,6 +63,7 @@ pub struct Look {
+     color: Hsla,
+     strike: bool,
+     link: Option<String>,
++    link_start: usize,
+     math: Option<Math>,
+ }
+
+@@ -74,6 +75,7 @@ pub struct ParaEl {
+     pub laid: Laid,
+     /// Accent, inline code's tint, the selection's ground.
+     pub colors: [Hsla; 3],
++    pub link_color: Hsla,
+     /// In a note: inline code on a chip close about its letters, in code's ink.
+     pub note: Option<Hsla>,
+ }
+@@ -87,12 +89,16 @@ impl ParaEl {
+         let around = window.text_style();
+         let em = f32::from(around.font_size.to_pixels(window.rem_size()));
+         let st = &span.style;
+-        let accent = st.foot || st.link.is_some();
+-        let color = match (accent, st.mark) {
+-            (_, true) => around.color.opacity(MARK_FADE),
+-            (true, _) => self.colors[0],
+-            _ if st.code => self.note.unwrap_or(around.color),
+-            _ => around.color,
++        let color = if st.mark {
++            around.color.opacity(MARK_FADE)
++        } else if st.link.is_some() {
++            self.link_color
++        } else if st.foot {
++            self.colors[0]
++        } else if st.code {
++            self.note.unwrap_or(around.color)
++        } else {
++            around.color
+         };
+         let math = st
+             .math
+@@ -123,6 +129,7 @@ impl ParaEl {
+             color,
+             strike: st.strike,
+             link: st.link.clone(),
++            link_start: 0,
+             math,
+         }
+     }
+@@ -222,9 +229,16 @@ impl Element for ParaEl {
+         window: &mut Window,
+         cx: &mut App,
+     ) -> (LayoutId, Self::RequestLayoutState) {
+-        let looks: Vec<Look> = (self.spans.iter())
+-            .map(|s| self.look(s, window, cx))
+-            .collect();
++        let mut looks = Vec::with_capacity(self.spans.len());
++        let mut start = 0;
++        for (tag, span) in self.spans.iter().enumerate() {
++            if self.spans[start].style.link != span.style.link {
++                start = tag;
++            }
++            let mut look = self.look(span, window, cx);
++            look.link_start = start;
++            looks.push(look);
++        }
+         let around = window.text_style();
+         let lh = f32::from(around.line_height_in_pixels(window.rem_size()));
+         let em = around.font_size.to_pixels(window.rem_size());
+@@ -263,10 +277,10 @@ impl Element for ParaEl {
+         let at = self.laid.0.borrow();
+         let mut links = Links::new();
+         for row in &at.rows.rows {
+-            for f in row.frags.iter().filter(|f| looks[f.tag].link.is_some()) {
+-                let corner = bounds.origin + point(px(f.x), px(row.top));
+-                let area = Bounds::new(corner, size(px(f.ink(&at.rows.text)), px(row.h)));
+-                links.push((f.tag, window.insert_hitbox(area, HitboxBehavior::Normal)));
++            for (tag, x, width) in paint::link_runs(&row.frags, looks, &at.rows.text) {
++                let corner = bounds.origin + point(px(x), px(row.top));
++                let area = Bounds::new(corner, size(px(width), px(row.h)));
++                links.push((tag, window.insert_hitbox(area, HitboxBehavior::Normal)));
+             }
+         }
+         (whole, links)
+diff --git a/desktop/src/agents/para_paint.rs b/desktop/src/agents/para_paint.rs
+index 6093227..2b9e8f5 100644
+--- a/desktop/src/agents/para_paint.rs
++++ b/desktop/src/agents/para_paint.rs
+@@ -1,8 +1,25 @@
+ //! A laid-out paragraph's painting (tints, the selection over them, words and formulas, the
+-//! hovered link's underline) and its links' clicks.
++//! links' underlines) and its links' clicks.
+
+ use super::*;
+
++/// One hit target and underline per row of a link, including spaces between
++/// differently formatted parts of the same label.
++pub(super) fn link_runs<'a>(
++    frags: &'a [Frag],
++    looks: &'a [Look],
++    text: &'a str,
++) -> impl Iterator<Item = (usize, f32, f32)> + 'a {
++    frags
++        .chunk_by(|a, b| looks[a.tag].link_start == looks[b.tag].link_start)
++        .filter_map(move |run| {
++            let (first, last) = (run.first()?, run.last()?);
++            let look = &looks[first.tag];
++            look.link.as_ref()?;
++            Some((look.link_start, first.x, last.x + last.ink(text) - first.x))
++        })
++}
++
+ impl ParaEl {
+     pub(super) fn draw(
+         &self,
+@@ -39,12 +56,18 @@ impl ParaEl {
+                 let base = bounds.origin + point(px(f.x), px(row.base));
+                 let look = &looks[f.tag];
+                 words(f, &rows.text, look, (base, lh), window, cx);
+-                if under == Some(f.tag) {
+-                    let drop = (rows.seats[f.tag].down * 0.4).max(1.0);
+-                    let line = size(px(f.ink(&rows.text)), px(1.0));
+-                    let line = Bounds::new(base + point(px(0.0), px(drop)), line);
+-                    window.paint_quad(fill(line, look.color));
+-                }
++            }
++            for (tag, x, width) in link_runs(&row.frags, looks, &rows.text) {
++                let hovered = under == Some(tag);
++                let drop = (rows.seats[tag].down * 0.65).round().max(1.0);
++                let pos = bounds.origin + point(px(x), px(row.base + drop));
++                let line = size(px(width), px(if hovered { 1.5 } else { 1.0 }));
++                let ink = if hovered {
++                    self.link_color
++                } else {
++                    self.link_color.opacity(0.55)
++                };
++                window.paint_quad(fill(Bounds::new(pos, line), ink));
+             }
+         }
+     }
+diff --git a/desktop/src/agents/prose.rs b/desktop/src/agents/prose.rs
+index fb04e83..223acef 100644
+--- a/desktop/src/agents/prose.rs
++++ b/desktop/src/agents/prose.rs
+@@ -21,6 +21,7 @@ pub use gaps::gap;
+
+ #[path = "prose_links.rs"]
+ mod links;
++pub(super) use links::linked_text;
+ #[path = "prose_list.rs"]
+ mod list;
+ pub use list::Marker;
+diff --git a/desktop/src/agents/prose_links.rs b/desktop/src/agents/prose_links.rs
+index 1b75e9f..344077f 100644
+--- a/desktop/src/agents/prose_links.rs
++++ b/desktop/src/agents/prose_links.rs
+@@ -44,6 +44,25 @@ fn link_spans(spans: &mut Vec<Span>) {
+     *spans = out;
+ }
+
++/// Keep prompts literal, including Markdown punctuation and line breaks.
++pub(in crate::agents) fn linked_text(text: &str) -> Option<Vec<Span>> {
++    if !text.contains("http") {
++        return None;
++    }
++    let mut spans = Vec::new();
++    split(
++        Span {
++            text: text.to_owned(),
++            style: Default::default(),
++        },
++        &mut spans,
++    );
++    spans
++        .iter()
++        .any(|s| s.style.link.is_some())
++        .then_some(spans)
++}
++
+ /// A plain span cut at its URLs, each URL a link span.
+ fn split(s: Span, out: &mut Vec<Span>) {
+     let mut at = 0;
+@@ -157,6 +176,25 @@ mod tests {
+         assert!(url_ranges("https:// x").is_empty());
+     }
+
++    #[test]
++    fn prompt_links_preserve_literal_text_and_exclude_trailing_punctuation() {
++        let text = "**see** (https://demo.org/a).\nΔ http://localhost:8794/#reports!";
++        let spans = super::linked_text(text).unwrap();
++        assert_eq!(
++            spans.iter().map(|s| s.text.as_str()).collect::<String>(),
++            text
++        );
++        let links: Vec<_> = spans
++            .iter()
++            .filter_map(|s| s.style.link.as_deref())
++            .collect();
++        assert_eq!(
++            links,
++            ["https://demo.org/a", "http://localhost:8794/#reports"]
++        );
++        assert!(super::linked_text("plain http text").is_none());
++    }
++
+     #[test]
+     fn table_cells_link_too() {
+         let b = blocks("| a | b |\n|---|---|\n| see http://h:1/x | 2 |");
+diff --git a/desktop/src/agents/prose_text.rs b/desktop/src/agents/prose_text.rs
+index 34c3994..6050327 100644
+--- a/desktop/src/agents/prose_text.rs
++++ b/desktop/src/agents/prose_text.rs
+@@ -200,6 +200,7 @@ pub fn para_el(spans: &[Span], theme: &Theme, id: &str, at: Option<At>) -> AnyEl
+         dragged: at.map(|a| a.sel.dragged.clone()).unwrap_or_default(),
+         laid: laid.clone(),
+         colors: ParaEl::colors(theme),
++        link_color: theme.blue,
+         note: at.filter(|a| a.sel.note).map(|_| note_code(theme)),
+     };
+     marked(el.into_any_element(), Laid::Para(laid), at)
 diff --git a/desktop/src/agents/state.rs b/desktop/src/agents/state.rs
 index e53824c..fada0c6 100644
 --- a/desktop/src/agents/state.rs
@@ -601,6 +862,604 @@ index 5b17953..5b2b6a6 100644
              .children(self.rail_el(&theme, cx))
              .child(composer)
              .children(down)
+diff --git a/desktop/src/browser/edge.rs b/desktop/src/browser/edge.rs
+index d135273..3b73b5c 100644
+--- a/desktop/src/browser/edge.rs
++++ b/desktop/src/browser/edge.rs
+@@ -2,7 +2,7 @@
+ //! evenly to fit the new box, at its top left as a page sits, and the rest of the box the page's
+ //! own background, sampled from the frame's right and bottom edges.
+
+-use gpui::RenderImage;
++use super::frame::Frame;
+
+ /// The frame's scale in a `bw`×`bh` box (device px): None when it fits (CEF's rounding, ≤ 2 px a
+ /// side), else the even scale that fits it whole, whichever side is tighter.
+@@ -15,16 +15,9 @@ pub fn uniform_k(fw: u32, fh: u32, bw: u32, bh: u32) -> Option<f32> {
+ }
+
+ /// The commonest colour (r, g, b) on a frame's right column and bottom row: the page's
+-/// background where it shows past the scaled frame. `px` is BGRA rows of `stride`.
+-pub fn edge_rgb(px: &[u8], stride: usize, w: usize, h: usize) -> Option<[u8; 3]> {
+-    if w == 0 || h == 0 || px.len() < stride * (h - 1) + w * 4 {
+-        return None;
+-    }
+-    const N: usize = 48;
+-    let at = |x: usize, y: usize| {
+-        let i = y * stride + x * 4;
+-        [px[i + 2], px[i + 1], px[i]]
+-    };
++/// background where it shows past the scaled frame.
++fn edge_rgb(w: u32, h: u32, at: impl Fn(u32, u32) -> [u8; 3]) -> [u8; 3] {
++    const N: u32 = 48;
+     let mut seen: Vec<([u8; 3], u32)> = Vec::new();
+     let mut add = |c: [u8; 3]| match seen.iter_mut().find(|(s, _)| *s == c) {
+         Some((_, n)) => *n += 1,
+@@ -34,18 +27,16 @@ pub fn edge_rgb(px: &[u8], stride: usize, w: usize, h: usize) -> Option<[u8; 3]>
+         add(at(w - 1, (i * (h - 1)) / (N - 1)));
+         add(at((i * (w - 1)) / (N - 1), h - 1));
+     }
+-    seen.into_iter().max_by_key(|&(_, n)| n).map(|(c, _)| c)
++    seen.into_iter()
++        .max_by_key(|&(_, n)| n)
++        .map(|(c, _)| c)
++        .unwrap_or([255; 3])
+ }
+
+ /// A stale frame's look in a `bw`×`bh` box: its scale and the page's background colour.
+-pub fn stale(im: &RenderImage, bw: u32, bh: u32) -> Option<(f32, gpui::Rgba)> {
+-    let s = im.size(0);
+-    let (w, h) = (s.width.0 as u32, s.height.0 as u32);
+-    let k = uniform_k(w, h, bw, bh)?;
+-    let c = im
+-        .as_bytes(0)
+-        .and_then(|px| edge_rgb(px, w as usize * 4, w as usize, h as usize));
+-    let [r, g, b] = c.unwrap_or([255, 255, 255]);
++pub fn stale(im: &Frame, bw: u32, bh: u32) -> Option<(f32, gpui::Rgba)> {
++    let k = uniform_k(im.w, im.h, bw, bh)?;
++    let [r, g, b] = edge_rgb(im.w, im.h, |x, y| im.pixel(x, y));
+     let f = |v: u8| v as f32 / 255.0;
+     Some((
+         k,
+@@ -77,15 +68,13 @@ mod tests {
+     #[test]
+     fn the_edge_colour_is_the_commonest_one() {
+         let (w, h) = (100, 80);
+-        let mut px = vec![0u8; w * h * 4];
+-        for (i, p) in px.chunks_mut(4).enumerate() {
+-            let c = match i % w == 50 {
+-                true => [255, 255, 255, 255],
+-                false => [0x77, 0xaa, 0x22, 255],
+-            };
+-            p.copy_from_slice(&c);
+-        }
+-        assert_eq!(edge_rgb(&px, w * 4, w, h), Some([0x22, 0xaa, 0x77]));
+-        assert_eq!(edge_rgb(&px[..10], w * 4, w, h), None);
++        let colour = edge_rgb(w, h, |x, _| {
++            if x == 50 {
++                [255; 3]
++            } else {
++                [0x22, 0xaa, 0x77]
++            }
++        });
++        assert_eq!(colour, [0x22, 0xaa, 0x77]);
+     }
+ }
+diff --git a/desktop/src/browser/events.rs b/desktop/src/browser/events.rs
+index 008317d..92cf331 100644
+--- a/desktop/src/browser/events.rs
++++ b/desktop/src/browser/events.rs
+@@ -54,7 +54,7 @@ impl BrowserView {
+         while let Some(m) = msg.take().or_else(|| more.try_recv().ok()) {
+             match m {
+                 Msg::Exited(why) => return self.stopped(why, cx),
+-                Msg::Frame { image, .. } => self.page_mut(id).map(|p| p.frame = Some(image)),
++                Msg::Frame { image, .. } => self.page_mut(id).map(|p| p.set_frame(Some(image), cx)),
+                 Msg::Event(e) => self.on_event(id, e, cx),
+             };
+         }
+@@ -79,6 +79,7 @@ impl BrowserView {
+                     Event::Url { url, .. } => p.url = url,
+                     Event::Title { title, .. } => p.title = title,
+                     Event::Editable { on, .. } => p.editable = on,
++                    Event::Cursor { kind, .. } => p.cursor = super::page::page_cursor(&kind),
+                     Event::Loading { loading, .. } => p.loading = loading,
+                     Event::Found { count, current, .. } => p.found = Some((current, count)),
+                     Event::Favicon { png, .. } => {
+@@ -98,9 +99,10 @@ impl BrowserView {
+
+     /// Every page went with the host: the parked tabs can come back with `X`.
+     fn stopped(&mut self, why: String, cx: &mut Context<Self>) {
++        self.release_frames(cx);
+         let parked = self.ring.take_parked();
+         self.closed.extend(parked.into_iter().map(|p| p.url));
+-        (self.host, self.tab.frame, self.tab.events) = (None, None, None);
++        (self.host, self.tab.events) = (None, None);
+         (self.tab.editable, self.hints) = (false, false);
+         self.tab.sent.set(None);
+         let body = format!("{why}\nr starts it again.");
+@@ -108,10 +110,11 @@ impl BrowserView {
+         cx.notify();
+     }
+
+-    /// A new document has no text input focused and no hints; a loaded one gets the scrollbar.
++    /// History and fragment changes also toggle loading. Only the host knows when
++    /// a new document actually replaces the focused field.
+     fn loading(&mut self, loading: bool) {
+         if loading && !self.tab.loading {
+-            (self.tab.editable, self.hints) = (false, false);
++            self.hints = false;
+         }
+         if self.tab.loading && !loading {
+             let (id, code) = (self.tab.id, super::scripts::SCROLLBAR_JS.into());
+diff --git a/desktop/src/browser/frame.rs b/desktop/src/browser/frame.rs
+new file mode 100644
+index 0000000..ec56920
+--- /dev/null
++++ b/desktop/src/browser/frame.rs
+@@ -0,0 +1,129 @@
++//! Browser snapshots. A caret or progress indicator should replace only the tiles it touches,
++//! even when the UI skips intermediate frames.
++use std::sync::Arc;
++
++use gpui::{App, RenderImage};
++
++const TILE: u32 = 512;
++
++pub struct Frame {
++    pub w: u32,
++    pub h: u32,
++    pub tiles: Vec<Arc<RenderImage>>,
++}
++
++impl Frame {
++    pub fn origin(&self, index: usize) -> (u32, u32) {
++        let cols = self.w.div_ceil(TILE);
++        (index as u32 % cols * TILE, index as u32 / cols * TILE)
++    }
++
++    pub fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
++        let idx = y / TILE * self.w.div_ceil(TILE) + x / TILE;
++        let tile = &self.tiles[idx as usize];
++        let width = tile.size(0).width.0 as u32;
++        let off = (((y % TILE) * width + x % TILE) * 4) as usize;
++        let b = tile.as_bytes(0).unwrap();
++        [b[off + 2], b[off + 1], b[off]]
++    }
++
++    /// The wire supplies BGRA rows, either a complete image or a rectangle within one.
++    pub fn update(
++        prev: Option<&Self>,
++        (w, h): (u32, u32),
++        rect: Option<[u32; 4]>,
++        bytes: &[u8],
++    ) -> Option<Self> {
++        let [x, y, rw, rh] = rect.unwrap_or([0, 0, w, h]);
++        let (right, bottom) = (x.checked_add(rw)?, y.checked_add(rh)?);
++        if rw == 0
++            || rh == 0
++            || right > w
++            || bottom > h
++            || bytes.len() != rw as usize * rh as usize * 4
++        {
++            return None;
++        }
++        let prev = prev.filter(|p| (p.w, p.h) == (w, h));
++        if rect.is_some() && prev.is_none() {
++            return None;
++        }
++        let mut tiles = Vec::new();
++        for ty in (0..h).step_by(TILE as usize) {
++            for tx in (0..w).step_by(TILE as usize) {
++                let (tw, th) = (TILE.min(w - tx), TILE.min(h - ty));
++                let (left, top) = (x.max(tx), y.max(ty));
++                let (end, stop) = (right.min(tx + tw), bottom.min(ty + th));
++                let old = prev.map(|p| &p.tiles[tiles.len()]);
++                if left >= end || top >= stop {
++                    tiles.push(old?.clone());
++                    continue;
++                }
++                let row = (end - left) as usize * 4;
++                let mut data = if row == tw as usize * 4 && stop - top == th {
++                    Vec::with_capacity(row * th as usize)
++                } else {
++                    old?.as_bytes(0)?.to_vec()
++                };
++                let full = data.is_empty();
++                for j in top..stop {
++                    let src = ((j - y) as usize * rw as usize + (left - x) as usize) * 4;
++                    let line = &bytes[src..src + row];
++                    if full {
++                        data.extend_from_slice(line);
++                    } else {
++                        let dst = ((j - ty) * tw + left - tx) as usize * 4;
++                        data[dst..dst + row].copy_from_slice(line);
++                    }
++                }
++                let buffer = image::RgbaImage::from_raw(tw, th, data)?;
++                tiles.push(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])));
++            }
++        }
++        Some(Self { w, h, tiles })
++    }
++
++    /// GPUI keeps uploaded textures until explicitly released.
++    pub fn release_except(&self, next: Option<&Self>, cx: &mut App) {
++        for (i, tile) in self.tiles.iter().enumerate() {
++            if !next
++                .and_then(|n| n.tiles.get(i))
++                .is_some_and(|t| Arc::ptr_eq(t, tile))
++            {
++                cx.drop_image(tile.clone(), None);
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn patch_across_tile_boundaries_preserves_snapshots_and_untouched_tiles() {
++        let size = (TILE * 2 + 1, TILE + 1);
++        let all = vec![0; (size.0 * size.1 * 4) as usize];
++        let a = Frame::update(None, size, None, &all).unwrap();
++        let rect = Some([TILE - 1, TILE - 1, 2, 2]);
++        let b = Frame::update(
++            Some(&a),
++            size,
++            rect,
++            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
++        )
++        .unwrap();
++        assert_eq!(a.pixel(TILE, TILE), [0; 3]);
++        assert_eq!(b.pixel(TILE - 1, TILE - 1), [3, 2, 1]);
++        assert_eq!(b.pixel(TILE, TILE - 1), [7, 6, 5]);
++        assert_eq!(b.pixel(TILE - 1, TILE), [11, 10, 9]);
++        assert_eq!(b.pixel(TILE, TILE), [15, 14, 13]);
++        assert_eq!(b.pixel(TILE + 1, TILE), [0; 3]);
++        assert!(Arc::ptr_eq(&a.tiles[5], &b.tiles[5]));
++        assert_eq!(b.origin(5), (2 * TILE, TILE));
++        assert!(Frame::update(None, size, rect, &[1; 16]).is_none());
++        assert!(Frame::update(Some(&a), size, rect, &[1; 15]).is_none());
++        assert!(Frame::update(Some(&a), (size.0 + 1, size.1), rect, &[1; 16]).is_none());
++        assert!(Frame::update(Some(&a), size, Some([size.0, 0, 1, 1]), &[1; 4]).is_none());
++    }
++}
+diff --git a/desktop/src/browser/host.rs b/desktop/src/browser/host.rs
+index 3f04cec..06cb6d1 100644
+--- a/desktop/src/browser/host.rs
++++ b/desktop/src/browser/host.rs
+@@ -9,8 +9,8 @@ use std::process::ChildStdout;
+ use std::sync::{Arc, mpsc};
+ use std::time::Duration;
+
++use super::frame::Frame;
+ use browser_wire::{Cmd, Event, Id, read_event, write_cmd};
+-use gpui::RenderImage;
+
+ /// What the reader thread hands the column.
+ pub enum Msg {
+@@ -18,7 +18,7 @@ pub enum Msg {
+     /// A whole frame of page `id`, `w`×`h` device px.
+     Frame {
+         id: Id,
+-        image: Arc<RenderImage>,
++        image: Arc<Frame>,
+     },
+     /// The host is gone, and why.
+     Exited(String),
+@@ -108,20 +108,20 @@ fn thread(name: &str, run: impl FnOnce() + Send + 'static) -> std::io::Result<()
+ /// Reads the host's stdout until it closes or the column is gone; returns why it stopped.
+ fn read_events(stdout: ChildStdout, tx: &async_channel::Sender<Msg>) -> String {
+     let mut r = BufReader::with_capacity(1 << 20, stdout);
+-    let mut last: HashMap<Id, Vec<u8>> = HashMap::new();
++    let mut last: HashMap<Id, std::sync::Weak<Frame>> = HashMap::new();
+     loop {
+         let msg = match read_event(&mut r) {
+             Ok(None) => return "it exited".into(),
+             Err(e) => return format!("its pipe failed: {e}"),
+             Ok(Some((Event::Frame { id, w, h, rect }, px))) => {
+-                let Some(bytes) = whole_frame(last.remove(&id), (w, h), rect, px) else {
++                let prev = last.get(&id).and_then(std::sync::Weak::upgrade);
++                let Some(frame) = Frame::update(prev.as_deref(), (w, h), rect, &px) else {
+                     continue;
+                 };
+-                last.insert(id, bytes.clone());
+-                let Some(buffer) = image::RgbaImage::from_raw(w, h, bytes) else {
+-                    continue;
+-                };
+-                let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
++                let image = Arc::new(frame);
++                // The event queue or the page owns each snapshot. Closing a tab
++                // should free its pixels without waiting for the host to quit.
++                last.insert(id, Arc::downgrade(&image));
+                 Msg::Frame { id, image }
+             }
+             Ok(Some((event, _))) => Msg::Event(event),
+@@ -131,50 +131,3 @@ fn read_events(stdout: ChildStdout, tx: &async_channel::Sender<Msg>) -> String {
+         }
+     }
+ }
+-
+-/// A frame's whole BGRA image: a full frame is its pixels as they came; a `rect` frame is the
+-/// previous image (same size) with those rows written over it. None when a rectangle has no
+-/// previous image of that size (the host sends a whole one soon).
+-pub fn whole_frame(
+-    prev: Option<Vec<u8>>,
+-    (w, h): (u32, u32),
+-    rect: Option<[u32; 4]>,
+-    px: Vec<u8>,
+-) -> Option<Vec<u8>> {
+-    let Some([x, y, rw, rh]) = rect else {
+-        return (px.len() == w as usize * h as usize * 4).then_some(px);
+-    };
+-    let mut out = prev.filter(|p| p.len() == w as usize * h as usize * 4)?;
+-    if x + rw > w || y + rh > h {
+-        return None;
+-    }
+-    let row = rw as usize * 4;
+-    for r in 0..rh as usize {
+-        let at = ((y as usize + r) * w as usize + x as usize) * 4;
+-        out[at..at + row].copy_from_slice(px.get(r * row..(r + 1) * row)?);
+-    }
+-    Some(out)
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::whole_frame;
+-
+-    #[test]
+-    fn a_rect_frame_writes_over_the_last_whole_one() {
+-        let whole = whole_frame(None, (2, 2), None, vec![0; 16]).unwrap();
+-        let got = whole_frame(Some(whole), (2, 2), Some([1, 1, 1, 1]), vec![9; 4]).unwrap();
+-        assert_eq!(&got[12..], &[9, 9, 9, 9]);
+-        assert_eq!(&got[..12], &[0; 12]);
+-        assert_eq!(
+-            whole_frame(None, (2, 2), Some([0, 0, 1, 1]), vec![9; 4]),
+-            None
+-        );
+-        assert_eq!(whole_frame(None, (2, 2), None, vec![0; 3]), None);
+-        let small = Some(vec![0; 16]);
+-        assert_eq!(
+-            whole_frame(small, (2, 2), Some([1, 1, 2, 1]), vec![9; 8]),
+-            None
+-        );
+-    }
+-}
+diff --git a/desktop/src/browser/keyboard.rs b/desktop/src/browser/keyboard.rs
+index 0d15526..54ba5c8 100644
+--- a/desktop/src/browser/keyboard.rs
++++ b/desktop/src/browser/keyboard.rs
+@@ -111,11 +111,6 @@ impl BrowserView {
+         }
+         if self.tab.editable {
+             self.send_key(ks);
+-            if ks.key == "escape" {
+-                // vimium: Esc leaves the text input, so the keys are ours again at once
+-                self.js(scripts::BLUR_JS.into());
+-                self.tab.editable = false;
+-            }
+             return;
+         }
+         let v = self.vim.feed(typed, ks.modifiers.control);
+diff --git a/desktop/src/browser/mod.rs b/desktop/src/browser/mod.rs
+index 81e0907..bf1b404 100644
+--- a/desktop/src/browser/mod.rs
++++ b/desktop/src/browser/mod.rs
+@@ -7,6 +7,7 @@ pub mod events;
+ mod field;
+ mod find;
+ mod firefox;
++mod frame;
+ pub mod head;
+ mod host;
+ mod input;
+diff --git a/desktop/src/browser/page.rs b/desktop/src/browser/page.rs
+index 7038ea5..b2f42f9 100644
+--- a/desktop/src/browser/page.rs
++++ b/desktop/src/browser/page.rs
+@@ -6,7 +6,7 @@ use std::rc::Rc;
+ use std::sync::Arc;
+
+ use browser_wire::Id;
+-use gpui::{Image, RenderImage, Task};
++use gpui::{CursorStyle, Image, Task};
+
+ /// The view sent to CEF: CSS px and the device scale.
+ pub type Sent = Option<(u32, u32, f32)>;
+@@ -17,17 +17,40 @@ pub struct Page {
+     pub url: String,
+     pub title: String,
+     pub icon: Option<Arc<Image>>,
+-    pub frame: Option<Arc<RenderImage>>,
++    pub frame: Option<Arc<super::frame::Frame>>,
+     pub sent: Rc<Cell<Sent>>,
+     /// A text input in the page has the focus: keys are the page's, not vimium's.
+     pub editable: bool,
++    pub cursor: CursorStyle,
+     pub loading: bool,
+     /// Find in page: the match shown and how many (1-based).
+     pub found: Option<(i32, i32)>,
+     pub events: Option<Task<()>>,
+ }
+
++/// CEF calls its default arrow "pointer" and its link pointer "hand".
++pub fn page_cursor(kind: &str) -> CursorStyle {
++    match kind {
++        "hand" => CursorStyle::PointingHand,
++        "text" => CursorStyle::IBeam,
++        "cross" => CursorStyle::Crosshair,
++        "not_allowed" => CursorStyle::OperationNotAllowed,
++        "grab" => CursorStyle::OpenHand,
++        "grabbing" => CursorStyle::ClosedHand,
++        "resize_x" => CursorStyle::ResizeLeftRight,
++        "resize_y" => CursorStyle::ResizeUpDown,
++        _ => CursorStyle::Arrow,
++    }
++}
++
+ impl Page {
++    pub fn set_frame(&mut self, next: Option<Arc<super::frame::Frame>>, cx: &mut gpui::App) {
++        if let Some(old) = self.frame.take() {
++            old.release_except(next.as_deref(), cx);
++        }
++        self.frame = next;
++    }
++
+     pub fn new(url: String) -> Self {
+         Page {
+             url,
+@@ -50,6 +73,14 @@ impl Page {
+ mod tests {
+     use super::Page;
+
++    #[test]
++    fn links_get_a_hand_and_ordinary_page_content_gets_an_arrow() {
++        use super::{CursorStyle, page_cursor};
++        assert_eq!(page_cursor("hand"), CursorStyle::PointingHand);
++        assert_eq!(page_cursor("pointer"), CursorStyle::Arrow);
++        assert_eq!(page_cursor("text"), CursorStyle::IBeam);
++    }
++
+     #[test]
+     fn tile_letters() {
+         let l = |u: &str| Page::new(u.into()).letter();
+diff --git a/desktop/src/browser/scripts.rs b/desktop/src/browser/scripts.rs
+index 950dd71..c200f47 100644
+--- a/desktop/src/browser/scripts.rs
++++ b/desktop/src/browser/scripts.rs
+@@ -72,9 +72,6 @@ pub fn focus_input_js() -> String {
+ /// buttons), unless the page styles its own: a constructed sheet in a cascade layer.
+ pub const SCROLLBAR_JS: &str = "(function(){const h=document.documentElement;if(!h||window.__vsb)return;const c=getComputedStyle(h);if(c.scrollbarColor!=='auto'||c.scrollbarWidth!=='auto')return;window.__vsb=1;try{const s=new CSSStyleSheet();s.replaceSync('@layer valerie-scrollbar{::-webkit-scrollbar{width:10px;height:10px;background:transparent}::-webkit-scrollbar-thumb{background:rgba(128,128,128,.45);background-clip:padding-box;border:2px solid transparent;border-radius:5px}::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}::-webkit-scrollbar-button{display:none;width:0;height:0}}');document.adoptedStyleSheets=[...document.adoptedStyleSheets,s];}catch(e){h.style.scrollbarColor='rgba(128,128,128,.45) transparent';h.style.scrollbarWidth='thin';}})();";
+
+-pub const BLUR_JS: &str =
+-    "(function(){const a=document.activeElement;if(a&&a!==document.body)a.blur();})();";
+-
+ pub const HINTS_CLEAR_JS: &str = "window.__vh&&window.__vh.clear();";
+
+ pub fn hints_key_js(c: char) -> String {
+diff --git a/desktop/src/browser/tabs.rs b/desktop/src/browser/tabs.rs
+index 5dbd5de..638561c 100644
+--- a/desktop/src/browser/tabs.rs
++++ b/desktop/src/browser/tabs.rs
+@@ -71,7 +71,7 @@ impl BrowserView {
+             Vim::TabNext => self.ring.step(&mut self.tab, 1),
+             Vim::TabPrev => self.ring.step(&mut self.tab, -1),
+             Vim::TabGo(n) => self.ring.goto(&mut self.tab, n - 1),
+-            Vim::TabClose => return self.close_tab(),
++            Vim::TabClose => return self.close_tab(cx),
+             Vim::TabReopen => return self.reopen_tab(cx),
+             _ => false,
+         };
+@@ -82,13 +82,14 @@ impl BrowserView {
+
+     /// `x`: the tab goes (its address kept for `X`); the next one takes over. The only tab
+     /// stays.
+-    fn close_tab(&mut self) {
+-        let Some(gone) = self.ring.close(&mut self.tab) else {
++    fn close_tab(&mut self, cx: &mut Context<Self>) {
++        let Some(mut gone) = self.ring.close(&mut self.tab) else {
+             return;
+         };
+         if let Some(host) = &self.host {
+             host.close(gone.id);
+         }
++        gone.set_frame(None, cx);
+         self.closed.push(gone.url);
+         self.switched(gone.id);
+     }
+diff --git a/desktop/src/browser/view.rs b/desktop/src/browser/view.rs
+index 75a5461..696f47b 100644
+--- a/desktop/src/browser/view.rs
++++ b/desktop/src/browser/view.rs
+@@ -10,8 +10,8 @@ use std::sync::mpsc;
+
+ use browser_wire::{Cmd, Id};
+ use gpui::{
+-    Bounds, Context, FocusHandle, Focusable, ObjectFit, Pixels, RenderImage, Window, canvas, div,
+-    img, prelude::*, px,
++    Bounds, Context, FocusHandle, Focusable, ObjectFit, Pixels, Window, canvas, div, img,
++    prelude::*, px,
+ };
+
+ use super::field::Field;
+@@ -56,6 +56,7 @@ pub struct BrowserView {
+ impl BrowserView {
+     /// A column with the address field open, for the first place to go.
+     pub fn new(cx: &mut Context<Self>) -> Self {
++        cx.on_release(Self::release_frames).detach();
+         let zoom = std::env::var("VALERIE_BROWSER_ZOOM")
+             .ok()
+             .and_then(|z| z.trim().parse().ok());
+@@ -107,7 +108,7 @@ impl BrowserView {
+     /// After "The browser stopped.": a new host, back at the last address.
+     pub(super) fn restart(&mut self, window: &Window, cx: &mut Context<Self>) {
+         self.down = None;
+-        self.tab.frame = None;
++        self.tab.set_frame(None, cx);
+         let url = self.tab.url.clone();
+         self.go(url, window, cx);
+     }
+@@ -168,6 +169,7 @@ impl BrowserView {
+         .size_full();
+         let mut page = div()
+             .id("browser-page")
++            .cursor(self.tab.cursor)
+             .relative()
+             .flex_1()
+             .w_full()
+@@ -188,25 +190,35 @@ impl BrowserView {
+ }
+
+ impl BrowserView {
++    pub(super) fn release_frames(&mut self, cx: &mut gpui::App) {
++        self.tab.set_frame(None, cx);
++        for page in self.ring.parked_mut() {
++            page.set_frame(None, cx);
++        }
++    }
++
+     /// The newest frame over the page box; one of another size (CEF still painting a resize)
+     /// scaled evenly at the top left on the page's own background (edge.rs).
+-    fn frame_el(&self, frame: Arc<RenderImage>, scale: f32) -> gpui::Div {
++    fn frame_el(&self, frame: Arc<super::frame::Frame>, scale: f32) -> gpui::Div {
+         let b = self.bounds.get().size;
+         let dev = |l: Pixels| (f32::from(l) * scale).round() as u32;
+         let stale = super::edge::stale(&frame, dev(b.width), dev(b.height));
+-        let pic = img(frame.clone()).absolute().top_0().left_0();
+-        let ground = div().absolute().size_full();
+-        match stale {
+-            None => ground
+-                .bg(gpui::white())
+-                .child(pic.size_full().object_fit(ObjectFit::Cover)),
+-            Some((k, bg)) => {
+-                let s = frame.size(0);
+-                let side = |d: i32| px(d as f32 * k / scale);
+-                let pic = pic.w(side(s.width.0)).h(side(s.height.0));
+-                ground.bg(bg).child(pic.object_fit(ObjectFit::Fill))
+-            }
++        let (k, bg) = stale.unwrap_or((1.0, gpui::white().into()));
++        let side = |d: u32| px((d as f32 * k).round() / scale);
++        let mut ground = div().absolute().size_full().bg(bg);
++        for (i, tile) in frame.tiles.iter().enumerate() {
++            let (x, y) = frame.origin(i);
++            let size = tile.size(0);
++            let pic = img(tile.clone())
++                .absolute()
++                .top(side(y))
++                .left(side(x))
++                .w(side(x + size.width.0 as u32) - side(x))
++                .h(side(y + size.height.0 as u32) - side(y))
++                .object_fit(ObjectFit::Fill);
++            ground = ground.child(pic);
+         }
++        ground
+     }
+ }
+
 diff --git a/desktop/src/local.rs b/desktop/src/local.rs
 index e0b8519..ff7bb7b 100644
 --- a/desktop/src/local.rs
@@ -884,3 +1743,41 @@ index d49dbf4..bc0b4c9 100644
 +    assert_eq!(s.widths()[0].1, 0.6);
 +    assert_eq!(s.widths()[1].1, 0.4);
 +}
+diff --git a/desktop/src/theme/contrast_tests.rs b/desktop/src/theme/contrast_tests.rs
+index 5201de8..84e98d3 100644
+--- a/desktop/src/theme/contrast_tests.rs
++++ b/desktop/src/theme/contrast_tests.rs
+@@ -64,6 +64,15 @@ fn faint(t: &Theme, min: f32, inks: &[Ground], grounds: &[Ground]) -> Vec<String
+         .collect()
+ }
+
++#[test]
++fn links_contrast_with_prose_inline_code_and_bubbles() {
++    for t in [Theme::light(), Theme::dark()] {
++        assert!(ratio(t.blue, t.page) >= TEXT);
++        assert!(ratio(t.blue, t.code_span) >= TEXT);
++        assert!(ratio(t.on_bubble().blue, t.bubble) >= TEXT);
++    }
++}
++
+ /// The grounds words are drawn on.
+ fn grounds(t: &Theme) -> Vec<Ground> {
+     let on = |top: Hsla, under: Hsla| over(top, under);
+diff --git a/desktop/src/theme/status.rs b/desktop/src/theme/status.rs
+index 948ac4b..c12d7c9 100644
+--- a/desktop/src/theme/status.rs
++++ b/desktop/src/theme/status.rs
+@@ -72,11 +72,12 @@ impl Theme {
+         }
+     }
+
+-    /// The theme of a bubble's words: on light's near-black bubble the selection is a light one.
++    /// The theme of a bubble's words: light's near-black bubble needs light links and selection.
+     pub fn on_bubble(&self) -> Self {
+         let mut t = self.clone();
+         if !t.dark {
+             t.sel = t.bubble_fg.opacity(0.3);
++            t.blue = Self::dark().blue;
+         }
+         t
+     }

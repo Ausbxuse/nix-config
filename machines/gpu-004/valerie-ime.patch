@@ -1,0 +1,31 @@
+diff --git a/browser-host/src/cmds.rs b/browser-host/src/cmds.rs
+index b2df0bb..2912c33 100644
+--- a/browser-host/src/cmds.rs
++++ b/browser-host/src/cmds.rs
+@@ -179,6 +179,10 @@ pub(crate) fn run_page_cmd(c: Cmd) {
+     }
+ }
+ 
++/// "Replace nothing" for input-method text (`CefRange::InvalidRange`). CEF drops the whole call,
++/// without an error, when the range is null.
++const NO_RANGE: Range = Range { from: u32::MAX, to: u32::MAX };
++
+ /// Keys, mouse, wheel and input-method text.
+ pub(crate) fn run_input_cmd(c: Cmd) {
+     match c {
+@@ -224,13 +228,13 @@ pub(crate) fn run_input_cmd(c: Cmd) {
+                 host.send_mouse_wheel_event(Some(&mouse_event(r(x), r(y), mods)), r(dx), r(dy))
+             })
+         }
+-        Cmd::Commit { id, text } => with_host(id, |_, host, _| host.ime_commit_text(Some(&text.as_str().into()), None, 0)),
++        Cmd::Commit { id, text } => with_host(id, |_, host, _| host.ime_commit_text(Some(&text.as_str().into()), Some(&NO_RANGE), 0)),
+         Cmd::Preedit { id, text, cursor } => with_host(id, |_, host, _| {
+             if text.is_empty() {
+                 host.ime_cancel_composition();
+             } else {
+                 let sel = Range { from: cursor, to: cursor };
+-                host.ime_set_composition(Some(&text.as_str().into()), Some(&[]), None, Some(&sel));
++                host.ime_set_composition(Some(&text.as_str().into()), Some(&[]), Some(&NO_RANGE), Some(&sel));
+             }
+         }),
+         c => run_other_cmd(c),

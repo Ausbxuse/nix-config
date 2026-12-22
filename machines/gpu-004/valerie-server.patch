@@ -1,0 +1,271 @@
+diff --git a/server/src/agents/codex/follow.rs b/server/src/agents/codex/follow.rs
+index c731224..4476197 100644
+--- a/server/src/agents/codex/follow.rs
++++ b/server/src/agents/codex/follow.rs
+@@ -12,7 +12,7 @@ use valerie_proto::{Ask, Event, Status, Working};
+ 
+ use super::rollout::Rollout;
+ use super::screen;
+-use crate::agents::follow::{read_from, Update};
++use crate::agents::follow::Update;
+ use crate::agents::list::Session;
+ use crate::agents::tmux;
+ use crate::agents::transcript::conversation;
+@@ -72,14 +72,17 @@ impl Follower {
+             .map_or(0, |m| m.len());
+         let mut out = Vec::new();
+         if self.path.as_ref() != Some(&path) || len < self.reader.offset {
+-            let bytes = path.as_deref().map(|p| read_from(p, 0)).unwrap_or_default();
+-            let (reader, entries) = Rollout::whole(&bytes);
+-            self.reader = reader;
++            self.reader = Rollout::default();
++            let mut entries = Vec::new();
++            if let Some(p) = path.as_deref() {
++                self.reader.read_on(p, |e| entries.push(e));
++            }
+             self.path = Some(path);
+             (self.working, self.ask, self.queued) = (None, None, Vec::new());
+             out.push(Update::Reset(conversation(entries)));
+         } else if let Some(p) = path.as_deref().filter(|_| len > self.reader.offset) {
+-            let entries = self.reader.feed(&read_from(p, self.reader.offset));
++            let mut entries = Vec::new();
++            self.reader.read_on(p, |e| entries.push(e));
+             if !entries.is_empty() {
+                 out.push(Update::Entries(entries));
+             }
+diff --git a/server/src/agents/codex/rollout.rs b/server/src/agents/codex/rollout.rs
+index 4b5b4ca..1981b20 100644
+--- a/server/src/agents/codex/rollout.rs
++++ b/server/src/agents/codex/rollout.rs
+@@ -2,12 +2,28 @@
+ //! turns appended bytes into the same entries Claude Code's transcript gives, and keeps the
+ //! turn in progress (busy since when, tokens spent).
+ 
++use std::borrow::Cow;
++use std::io::BufRead;
++use std::path::Path;
++
++use serde::Deserialize;
+ use serde_json::Value;
+ use valerie_proto::{Message, Role, Tool, ToolKind, ToolState, Turn};
+ 
+ use super::items;
++use crate::agents::follow::open_at;
+ use crate::agents::plan;
+-use crate::agents::transcript::{complete_lines, Entry};
++use crate::agents::transcript::Entry;
++
++/// The most room kept for an unfinished line once it is read.
++const LINE: usize = 1 << 20;
++
++/// A line's type alone: the rest is skipped, not built.
++#[derive(Deserialize)]
++struct Kind<'a> {
++    #[serde(borrow, rename = "type")]
++    kind: Cow<'a, str>,
++}
+ 
+ #[derive(Default)]
+ pub struct Rollout {
+@@ -25,13 +41,39 @@ pub struct Rollout {
+ }
+ 
+ impl Rollout {
++    /// What was written to `path` since it was last read, a line at a time.
++    pub fn read_on(&mut self, path: &Path, each: impl FnMut(Entry)) {
++        if let Some(file) = open_at(path, self.offset) {
++            self.read(file, each);
++        }
++    }
++
++    fn read(&mut self, mut from: impl BufRead, mut each: impl FnMut(Entry)) {
++        loop {
++            let had = self.partial.len();
++            // A failed read keeps what it got, so that is what counts.
++            let _ = from.read_until(b'\n', &mut self.partial);
++            self.offset += (self.partial.len() - had) as u64;
++            if !self.partial.ends_with(b"\n") {
++                break; // the end, or a line still being written
++            }
++            if let Some(line) = parsed(&self.partial) {
++                self.entries(&line).into_iter().for_each(&mut each);
++            }
++            self.partial.clear();
++            self.partial.shrink_to(LINE);
++        }
++    }
++
++    #[cfg(test)]
+     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Entry> {
+-        self.offset += bytes.len() as u64;
+-        let lines = complete_lines(&mut self.partial, bytes);
+-        lines.iter().flat_map(|l| self.entries(l)).collect()
++        let mut out = Vec::new();
++        self.read(bytes, |e| out.push(e));
++        out
+     }
+ 
+     /// A whole rollout read from its start.
++    #[cfg(test)]
+     pub fn whole(bytes: &[u8]) -> (Rollout, Vec<Entry>) {
+         let mut rollout = Rollout::default();
+         let entries = rollout.feed(bytes);
+@@ -121,6 +163,15 @@ impl Rollout {
+     }
+ }
+ 
++/// The line, when it is of a type `entries` reads. Codex writes its whole history again at each
++/// compaction, tens of MB in one line: those are never built.
++fn parsed(line: &[u8]) -> Option<Value> {
++    let Kind { kind } = serde_json::from_slice(line).ok()?;
++    matches!(&*kind, "event_msg" | "turn_context" | "response_item")
++        .then(|| serde_json::from_slice(line).ok())
++        .flatten()
++}
++
+ /// An `update_plan` call: the plan it sets, as a finished step.
+ fn plan_call(payload: &Value) -> Vec<Entry> {
+     if payload["name"] != "update_plan" {
+diff --git a/server/src/agents/codex/rollout_tests.rs b/server/src/agents/codex/rollout_tests.rs
+index 7549478..5674726 100644
+--- a/server/src/agents/codex/rollout_tests.rs
++++ b/server/src/agents/codex/rollout_tests.rs
+@@ -79,3 +79,18 @@ fn an_unfinished_line_waits() {
+     assert_eq!(rollout.feed(tail.as_bytes()).len(), 1);
+     assert_eq!(rollout.offset, END.len() as u64);
+ }
++
++#[test]
++fn a_compaction_is_skipped_and_leaves_no_room_behind() {
++    let long = "x".repeat(4 * LINE);
++    let compacted =
++        format!(r#"{{"timestamp":"t","type":"compacted","payload":{{"message":"{long}"}}}}"#);
++    let mut rollout = Rollout::default();
++    assert!(rollout.feed(&compacted.as_bytes()[..3 * LINE]).is_empty());
++    assert!(rollout.feed(&compacted.as_bytes()[3 * LINE..]).is_empty());
++    let entries = rollout.feed(format!("\n{TURN}").as_bytes());
++    assert_eq!(said(&entries), said(&Rollout::whole(TURN.as_bytes()).1));
++    assert_eq!(rollout.offset as usize, compacted.len() + 1 + TURN.len());
++    assert!(rollout.partial.capacity() <= LINE);
++    assert!(parsed(compacted.as_bytes()).is_none());
++}
+diff --git a/server/src/agents/codex/watch.rs b/server/src/agents/codex/watch.rs
+index 30975f1..43cad94 100644
+--- a/server/src/agents/codex/watch.rs
++++ b/server/src/agents/codex/watch.rs
+@@ -16,7 +16,6 @@ use valerie_proto::Message;
+ use super::find::{self, Head};
+ use super::rollout::Rollout;
+ use super::scan;
+-use crate::agents::follow::read_from;
+ use crate::agents::list::{any_exit, Session, Sessions};
+ use crate::agents::transcript::Entry;
+ use crate::agents::{glance, tmux};
+@@ -195,15 +194,15 @@ impl Live {
+         if len == self.reader.offset {
+             return;
+         }
+-        let bytes = read_from(&path, self.reader.offset);
+-        for entry in self.reader.feed(&bytes) {
++        let recent = &mut self.recent;
++        self.reader.read_on(&path, |entry| {
+             if let Entry::Said(message) = entry {
+-                self.recent.push_back(message);
+-                if self.recent.len() > RECENT {
+-                    self.recent.pop_front();
++                recent.push_back(message);
++                if recent.len() > RECENT {
++                    recent.pop_front();
+                 }
+             }
+-        }
++        });
+         self.waiting = false;
+     }
+ 
+diff --git a/server/src/agents/follow.rs b/server/src/agents/follow.rs
+index 4f1715a..b3e3a24 100644
+--- a/server/src/agents/follow.rs
++++ b/server/src/agents/follow.rs
+@@ -255,6 +255,14 @@ pub fn read_from(path: &Path, offset: u64) -> Vec<u8> {
+     bytes
+ }
+ 
++/// The file from `offset` on, read as it is asked for: a long session's log is gigabytes.
++pub fn open_at(path: &Path, offset: u64) -> Option<std::io::BufReader<std::fs::File>> {
++    use std::io::{Seek, SeekFrom};
++    let mut file = std::fs::File::open(path).ok()?;
++    file.seek(SeekFrom::Start(offset)).ok()?;
++    Some(std::io::BufReader::with_capacity(1 << 16, file))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/server/src/agents/transcript.rs b/server/src/agents/transcript.rs
+index a8d8b49..d1cfe2b 100644
+--- a/server/src/agents/transcript.rs
++++ b/server/src/agents/transcript.rs
+@@ -157,12 +157,13 @@ impl Tail {
+ 
+ /// The JSON lines completed by `bytes`, appended to what `partial` held back; an unfinished
+ /// last line stays in `partial`.
+-pub fn complete_lines(partial: &mut Vec<u8>, bytes: &[u8]) -> Vec<Value> {
++fn complete_lines(partial: &mut Vec<u8>, bytes: &[u8]) -> Vec<Value> {
+     partial.extend_from_slice(bytes);
+     let Some(end) = partial.iter().rposition(|&b| b == b'\n') else {
+         return Vec::new();
+     };
+-    let complete: Vec<u8> = partial.drain(..=end).collect();
++    let rest = partial.split_off(end + 1);
++    let complete = std::mem::replace(partial, rest);
+     complete
+         .split(|&b| b == b'\n')
+         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+diff --git a/server/src/archive/transcript.rs b/server/src/archive/transcript.rs
+index bceb602..3d51e43 100644
+--- a/server/src/archive/transcript.rs
++++ b/server/src/archive/transcript.rs
+@@ -1,6 +1,7 @@
+ //! One transcript as the index holds it: its row so far and its messages' words, read on from
+ //! where it was last read when it grows, again from the start when it was rewritten shorter.
+ 
++use std::io::BufRead;
+ use std::path::Path;
+ use std::time::UNIX_EPOCH;
+ 
+@@ -9,7 +10,7 @@ use valerie_proto::past::Past;
+ 
+ use super::head::Head;
+ use super::hit::{self, Said};
+-use crate::agents::follow::read_from;
++use crate::agents::follow::open_at;
+ 
+ #[derive(Default)]
+ pub struct Transcript {
+@@ -38,14 +39,20 @@ impl Transcript {
+         if meta.len() == self.offset {
+             return true;
+         }
+-        let bytes = read_from(path, self.offset);
+-        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+-        for line in bytes[..end].split(|b| *b == b'\n') {
+-            if let Ok(v) = serde_json::from_slice::<Value>(line) {
++        let Some(mut file) = open_at(path, self.offset) else {
++            return true;
++        };
++        let mut line = Vec::new();
++        while let Ok(n @ 1..) = file.read_until(b'\n', &mut line) {
++            if !line.ends_with(b"\n") {
++                break; // still being written: read again when it is whole
++            }
++            if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+                 self.see(&v);
+             }
++            self.offset += n as u64;
++            line.clear();
+         }
+-        self.offset += end as u64;
+         true
+     }
+ 

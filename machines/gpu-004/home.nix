@@ -6,14 +6,39 @@
   ...
 }: let
   # The local build finds Ubuntu's Vulkan drivers and keeps sessions on this host.
-  # Keep the local startup and queue fixes across just home until the pin includes them.
-  local = inputs.valerie.packages.${pkgs.stdenv.hostPlatform.system}.local;
+  # Keep the desktop and browser fixes across home switches until the pin includes them.
+  packages = inputs.valerie.packages.${pkgs.stdenv.hostPlatform.system};
+  local = packages.local;
+  browser = packages.valerie-browser.overrideAttrs (old: {
+    patches = (old.patches or []) ++ [./valerie-browser.patch ./valerie-ime.patch ./valerie-rate.patch];
+    # CEF otherwise masks both GPUs and falls back to software at 4K. At its usual 240 fps a
+    # playing video keeps the integrated GPU too busy to answer a key.
+    nativeBuildInputs = (old.nativeBuildInputs or []) ++ [pkgs.makeWrapper];
+    postFixup = (old.postFixup or "") + ''
+      wrapProgram "$out/bin/valerie-browser" \
+        --set VALERIE_BROWSER_IGPU_VENDOR amd \
+        --set VALERIE_BROWSER_FPS 60 \
+        --set __EGL_VENDOR_LIBRARY_FILENAMES ${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json \
+        --set LIBGL_DRIVERS_PATH ${pkgs.mesa}/lib/dri \
+        --set GBM_BACKENDS_PATH ${pkgs.mesa}/lib/gbm
+    '';
+  });
+  # Patched before its package is read: the latency patch also changes nix/gpui.patch, which
+  # goes into the vendored dependencies.
+  pkgsValerie = inputs.valerie.inputs.nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
+  source = pkgsValerie.applyPatches {
+    name = "valerie-source";
+    src = inputs.valerie;
+    patches = [./valerie-desktop.patch ./valerie-latency.patch ./valerie-server.patch];
+  };
   valerie =
     if (inputs.valerie.rev or null) == "41cb67c7f536de6ee219f7b252502d5885e2f45b"
     then
-      local.overrideAttrs (old: {
-        patches = (old.patches or []) ++ [./valerie-desktop.patch];
+      (pkgsValerie.callPackage "${source}/package.nix" {
+        craneLib = inputs.valerie.inputs.crane.mkLib pkgsValerie;
+        valerie-browser = browser;
       })
+      .local
     else local;
 in {
   # 27" 4K at ~70 cm: size 10 gives a 2.3 mm x-height (~0.19°), 225 columns.
