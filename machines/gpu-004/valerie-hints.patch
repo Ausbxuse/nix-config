@@ -1,0 +1,41 @@
+diff --git a/desktop/src/browser/events.rs b/desktop/src/browser/events.rs
+index 5c261b5..2e60220 100644
+--- a/desktop/src/browser/events.rs
++++ b/desktop/src/browser/events.rs
+@@ -159,6 +159,8 @@ impl BrowserView {
+             }
+             "hints" if text != "more" && !text.starts_with("shown") => self.hints = false,
+             "hints" if text == "shown:0" => self.hints = false,
++            // a key the page caught in a hidden box and has no use for
++            "unused" if !self.hints => self.show_hints(text == "F"),
+             "gi" if text == "focus" => self.tab.editable = true,
+             "ga" => {
+                 let at = super::head::shown_url(&self.tab.url);
+diff --git a/desktop/src/browser/keyboard.rs b/desktop/src/browser/keyboard.rs
+index 55742a1..e0063dd 100644
+--- a/desktop/src/browser/keyboard.rs
++++ b/desktop/src/browser/keyboard.rs
+@@ -150,10 +150,7 @@ impl BrowserView {
+                 crate::clip::write(ClipboardItem::new_string(self.tab.url.clone()), cx);
+                 self.note.say(format!("copied {}", self.tab.url));
+             }
+-            Vim::Hints { new } => {
+-                self.hints = true;
+-                self.js(scripts::hints_js(new));
+-            }
++            Vim::Hints { new } => self.show_hints(new),
+             Vim::Find => self.open_field(Field::find()),
+             Vim::FindNext { forward } => self.find(forward, true),
+             Vim::TabNext | Vim::TabPrev | Vim::TabGo(_) => self.tab_key(v, cx),
+@@ -180,6 +177,11 @@ impl BrowserView {
+         self.note.say(toggled_note(on, url, title));
+     }
+ 
++    pub(super) fn show_hints(&mut self, new: bool) {
++        self.hints = true;
++        self.js(scripts::hints_js(new));
++    }
++
+     pub(super) fn end_hints(&mut self) {
+         if self.hints {
+             self.js(scripts::HINTS_CLEAR_JS.into());

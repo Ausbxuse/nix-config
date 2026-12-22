@@ -10,7 +10,7 @@
   packages = inputs.valerie.packages.${pkgs.stdenv.hostPlatform.system};
   local = packages.local;
   browser = packages.valerie-browser.overrideAttrs (old: {
-    patches = (old.patches or []) ++ [./valerie-browser.patch ./valerie-ime.patch ./valerie-rate.patch];
+    patches = (old.patches or []) ++ [./valerie-browser.patch ./valerie-ime.patch ./valerie-rate.patch ./valerie-keytrap.patch];
     # CEF otherwise masks both GPUs and falls back to software at 4K. At its usual 240 fps a
     # playing video keeps the integrated GPU too busy to answer a key.
     nativeBuildInputs = (old.nativeBuildInputs or []) ++ [pkgs.makeWrapper];
@@ -29,7 +29,7 @@
   source = pkgsValerie.applyPatches {
     name = "valerie-source";
     src = inputs.valerie;
-    patches = [./valerie-desktop.patch ./valerie-latency.patch ./valerie-server.patch];
+    patches = [./valerie-desktop.patch ./valerie-latency.patch ./valerie-server.patch ./valerie-hints.patch];
   };
   valerie =
     if (inputs.valerie.rev or null) == "41cb67c7f536de6ee219f7b252502d5885e2f45b"
