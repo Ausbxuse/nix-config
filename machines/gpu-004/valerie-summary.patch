@@ -1,0 +1,118 @@
+diff --git a/server/src/agents/branch.rs b/server/src/agents/branch.rs
+index c79e635..9e8ff3e 100644
+--- a/server/src/agents/branch.rs
++++ b/server/src/agents/branch.rs
+@@ -166,6 +166,10 @@ mod tests {
+         let mut every = Tail::default();
+         let all = words(every.feed(bytes));
+         assert!(all.contains(&"first question".to_owned()), "{all:?}");
++        assert!(
++            !all.iter().any(|w| w.starts_with("This session")),
++            "{all:?}"
++        );
+         assert_eq!(words(Tail::whole(bytes).1), all);
+     }
+ }
+diff --git a/server/src/agents/transcript.rs b/server/src/agents/transcript.rs
+index d1cfe2b..b254d3c 100644
+--- a/server/src/agents/transcript.rs
++++ b/server/src/agents/transcript.rs
+@@ -93,7 +93,7 @@ impl Tail {
+         if line["isSidechain"] == true {
+             return;
+         }
+-        let user = line["type"] == "user" && line["isMeta"] != true;
++        let user = line["type"] == "user" && !unspoken(line);
+         let content = &line["message"]["content"];
+         let result = content
+             .as_array()
+@@ -118,7 +118,7 @@ impl Tail {
+     /// end of a turn.
+     fn entries(&mut self, line: &Value) -> Vec<Entry> {
+         match line["type"].as_str() {
+-            Some("user") if line["isMeta"] != true => blocks(Role::User, self.turns.user(line)),
++            Some("user") if !unspoken(line) => blocks(Role::User, self.turns.user(line)),
+             Some("assistant") => {
+                 let tokens = self.turns.assistant(line).map(Entry::Tokens);
+                 let mut said = blocks(Role::Assistant, line);
+@@ -155,6 +155,12 @@ impl Tail {
+     }
+ }
+ 
++/// A user line Claude Code wrote itself: a caveat, or the summary a compaction starts from
++/// (which carries `isCompactSummary` alone, without `isMeta`).
++pub fn unspoken(line: &Value) -> bool {
++    line["isMeta"] == true || line["isCompactSummary"] == true
++}
++
+ /// The JSON lines completed by `bytes`, appended to what `partial` held back; an unfinished
+ /// last line stays in `partial`.
+ fn complete_lines(partial: &mut Vec<u8>, bytes: &[u8]) -> Vec<Value> {
+diff --git a/server/src/agents/transcript_tests.rs b/server/src/agents/transcript_tests.rs
+index e9821b6..84c0ef6 100644
+--- a/server/src/agents/transcript_tests.rs
++++ b/server/src/agents/transcript_tests.rs
+@@ -5,6 +5,7 @@ use super::*;
+ const PROMPT: &str =
+     r#"{"type":"user","promptSource":"typed","message":{"role":"user","content":"héllo"}}"#;
+ const META: &str = r#"{"type":"user","isMeta":true,"message":{"content":"caveat"}}"#;
++const SUMMARY: &str = r#"{"type":"user","isVisibleInTranscriptOnly":true,"isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation"}}"#;
+ const TAG: &str = r#"{"type":"user","message":{"content":"<command-name>/clear</command-name>"}}"#;
+ const REPLY: &str = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":""},{"type":"text","text":"pong"}]}}"#;
+ const TOOL: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls\nwc","description":"List files"}}]}}"#;
+@@ -29,6 +30,7 @@ fn lines_become_entries() {
+     let check = [
+         (PROMPT, vec![said(Role::User, "héllo")]),
+         (META, vec![]),
++        (SUMMARY, vec![]),
+         (TAG, vec![]),
+         (REPLY, vec![said(Role::Assistant, "pong")]),
+         (TOOL, vec![Entry::Said(tools::call(&listed()))]),
+diff --git a/server/src/agents/turns.rs b/server/src/agents/turns.rs
+index 36d2758..0e73219 100644
+--- a/server/src/agents/turns.rs
++++ b/server/src/agents/turns.rs
+@@ -40,7 +40,7 @@ fn gap(a: Option<i64>, b: Option<i64>) -> Option<u64> {
+ fn prompt(line: &Value) -> bool {
+     let content = &line["message"]["content"];
+     let stopped = |t: &str| t.starts_with("[Request interrupted by user");
+-    if line["isMeta"] == true || line["isCompactSummary"] == true {
++    if super::transcript::unspoken(line) {
+         return false;
+     }
+     if let Some(text) = content.as_str() {
+diff --git a/server/src/archive/head.rs b/server/src/archive/head.rs
+index 97aacf3..b7c52e0 100644
+--- a/server/src/archive/head.rs
++++ b/server/src/archive/head.rs
+@@ -7,6 +7,8 @@ use std::path::Path;
+ use serde_json::Value;
+ use valerie_proto::past::Past;
+ 
++use crate::agents::transcript::unspoken;
++
+ const PROMPT_MAX: usize = 400;
+ 
+ /// What a transcript's entries said of it so far.
+@@ -38,7 +40,7 @@ impl Head {
+             "user" | "assistant" => self.messages += 1,
+             _ => self.titles.see(kind, v),
+         }
+-        if kind == "user" && self.prompt.is_empty() && v["isMeta"] != Value::Bool(true) {
++        if kind == "user" && self.prompt.is_empty() && !unspoken(v) {
+             self.prompt = prompt(&v["message"]["content"]);
+         }
+     }
+diff --git a/server/tests/fixtures/compacted.jsonl b/server/tests/fixtures/compacted.jsonl
+index ae19061..efe4b97 100644
+--- a/server/tests/fixtures/compacted.jsonl
++++ b/server/tests/fixtures/compacted.jsonl
+@@ -4,7 +4,7 @@
+ {"parentUuid": "a1", "isSidechain": false, "cwd": "/home/demo/src/app", "sessionId": "9a1d-demo", "type": "user", "uuid": "u2", "timestamp": "2026-12-14T03:50:00.000Z", "message": {"role": "user", "content": "second question"}}
+ {"parentUuid": "u2", "isSidechain": false, "cwd": "/home/demo/src/app", "sessionId": "9a1d-demo", "type": "assistant", "uuid": "a2", "timestamp": "2026-12-14T03:50:00.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "second answer"}]}}
+ {"parentUuid": null, "isSidechain": false, "cwd": "/home/demo/src/app", "sessionId": "9a1d-demo", "type": "system", "uuid": "cb", "timestamp": "2026-12-14T03:50:00.000Z", "subtype": "compact_boundary", "logicalParentUuid": "a2"}
+-{"parentUuid": "cb", "isSidechain": false, "cwd": "/home/demo/src/app", "sessionId": "9a1d-demo", "type": "user", "uuid": "sum", "timestamp": "2026-12-14T03:50:00.000Z", "message": {"role": "user", "content": "This session is being continued from a previous conversation."}, "isCompactSummary": true, "isMeta": true}
++{"parentUuid": "cb", "isSidechain": false, "cwd": "/home/demo/src/app", "sessionId": "9a1d-demo", "type": "user", "uuid": "sum", "timestamp": "2026-12-14T03:50:00.000Z", "message": {"role": "user", "content": "This session is being continued from a previous conversation."}, "isVisibleInTranscriptOnly": true, "isCompactSummary": true}
+ {"parentUuid": "sum", "isSidechain": false, "cwd": "/home/demo/src/app", "sessionId": "9a1d-demo", "type": "user", "uuid": "u3", "timestamp": "2026-12-14T03:50:00.000Z", "message": {"role": "user", "content": "after compaction"}}
+ {"parentUuid": "u3", "isSidechain": false, "cwd": "/home/demo/src/app", "sessionId": "9a1d-demo", "type": "assistant", "uuid": "a3", "timestamp": "2026-12-14T03:50:00.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "third answer"}]}}
+ {"parentUuid": "a2", "isSidechain": false, "cwd": "/home/demo/src/app", "sessionId": "9a1d-demo", "type": "system", "uuid": "inf", "timestamp": "2026-12-14T03:50:00.000Z", "subtype": "informational"}
