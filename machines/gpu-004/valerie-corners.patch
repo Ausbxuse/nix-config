@@ -1,0 +1,158 @@
+diff --git a/desktop/src/browser/edge.rs b/desktop/src/browser/edge.rs
+index 3b73b5c..1e3e9d9 100644
+--- a/desktop/src/browser/edge.rs
++++ b/desktop/src/browser/edge.rs
+@@ -33,12 +33,12 @@ fn edge_rgb(w: u32, h: u32, at: impl Fn(u32, u32) -> [u8; 3]) -> [u8; 3] {
+         .unwrap_or([255; 3])
+ }
+ 
+-/// A stale frame's look in a `bw`×`bh` box: its scale and the page's background colour.
+-pub fn stale(im: &Frame, bw: u32, bh: u32) -> Option<(f32, gpui::Rgba)> {
+-    let k = uniform_k(im.w, im.h, bw, bh)?;
++/// A frame's look in a `bw`×`bh` box: its scale (1 unless stale) and the page's background colour.
++pub fn look(im: &Frame, bw: u32, bh: u32) -> (f32, gpui::Rgba) {
++    let k = uniform_k(im.w, im.h, bw, bh).unwrap_or(1.0);
+     let [r, g, b] = edge_rgb(im.w, im.h, |x, y| im.pixel(x, y));
+     let f = |v: u8| v as f32 / 255.0;
+-    Some((
++    (
+         k,
+         gpui::Rgba {
+             r: f(r),
+@@ -46,7 +46,7 @@ pub fn stale(im: &Frame, bw: u32, bh: u32) -> Option<(f32, gpui::Rgba)> {
+             b: f(b),
+             a: 1.0,
+         },
+-    ))
++    )
+ }
+ 
+ #[cfg(test)]
+diff --git a/desktop/src/browser/frame.rs b/desktop/src/browser/frame.rs
+index ec56920..789cf11 100644
+--- a/desktop/src/browser/frame.rs
++++ b/desktop/src/browser/frame.rs
+@@ -5,6 +5,29 @@ use std::sync::Arc;
+ use gpui::{App, RenderImage};
+ 
+ const TILE: u32 = 512;
++/// The last row and column are never thinner than this (they join the ones before): the sheet's
++/// rounded corner has to fit in one tile.
++const LAST: u32 = 192;
++
++/// How many tiles `len` device px take.
++fn count(len: u32) -> u32 {
++    len.saturating_sub(LAST).div_ceil(TILE).max(1)
++}
++
++/// Where tile `i` of `len` device px starts and ends.
++fn span(i: u32, len: u32) -> (u32, u32) {
++    let end = if i + 1 == count(len) {
++        len
++    } else {
++        (i + 1) * TILE
++    };
++    (i * TILE, end)
++}
++
++/// The tile holding `at`, of `len` device px.
++fn tile_at(at: u32, len: u32) -> u32 {
++    (at / TILE).min(count(len) - 1)
++}
+ 
+ pub struct Frame {
+     pub w: u32,
+@@ -14,15 +37,15 @@ pub struct Frame {
+ 
+ impl Frame {
+     pub fn origin(&self, index: usize) -> (u32, u32) {
+-        let cols = self.w.div_ceil(TILE);
++        let cols = count(self.w);
+         (index as u32 % cols * TILE, index as u32 / cols * TILE)
+     }
+ 
+     pub fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
+-        let idx = y / TILE * self.w.div_ceil(TILE) + x / TILE;
+-        let tile = &self.tiles[idx as usize];
++        let (col, row) = (tile_at(x, self.w), tile_at(y, self.h));
++        let tile = &self.tiles[(row * count(self.w) + col) as usize];
+         let width = tile.size(0).width.0 as u32;
+-        let off = (((y % TILE) * width + x % TILE) * 4) as usize;
++        let off = (((y - row * TILE) * width + x - col * TILE) * 4) as usize;
+         let b = tile.as_bytes(0).unwrap();
+         [b[off + 2], b[off + 1], b[off]]
+     }
+@@ -49,11 +72,11 @@ impl Frame {
+             return None;
+         }
+         let mut tiles = Vec::new();
+-        for ty in (0..h).step_by(TILE as usize) {
+-            for tx in (0..w).step_by(TILE as usize) {
+-                let (tw, th) = (TILE.min(w - tx), TILE.min(h - ty));
++        for (ty, foot) in (0..count(h)).map(|i| span(i, h)) {
++            for (tx, side) in (0..count(w)).map(|i| span(i, w)) {
++                let (tw, th) = (side - tx, foot - ty);
+                 let (left, top) = (x.max(tx), y.max(ty));
+-                let (end, stop) = (right.min(tx + tw), bottom.min(ty + th));
++                let (end, stop) = (right.min(side), bottom.min(foot));
+                 let old = prev.map(|p| &p.tiles[tiles.len()]);
+                 if left >= end || top >= stop {
+                     tiles.push(old?.clone());
+@@ -100,9 +123,20 @@ impl Frame {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn no_tile_is_too_thin_for_a_rounded_corner() {
++        for len in 1..TILE * 3 {
++            let spans: Vec<_> = (0..count(len)).map(|i| span(i, len)).collect();
++            assert_eq!((spans[0].0, spans[spans.len() - 1].1), (0, len));
++            assert!(spans.windows(2).all(|p| p[0].1 == p[1].0));
++            assert!(spans.iter().all(|(a, b)| b - a > LAST.min(len - 1)));
++            assert_eq!(tile_at(len - 1, len) + 1, count(len));
++        }
++    }
++
+     #[test]
+     fn patch_across_tile_boundaries_preserves_snapshots_and_untouched_tiles() {
+-        let size = (TILE * 2 + 1, TILE + 1);
++        let size = (TILE * 2 + LAST + 1, TILE + LAST + 1);
+         let all = vec![0; (size.0 * size.1 * 4) as usize];
+         let a = Frame::update(None, size, None, &all).unwrap();
+         let rect = Some([TILE - 1, TILE - 1, 2, 2]);
+diff --git a/desktop/src/browser/view.rs b/desktop/src/browser/view.rs
+index 4e47fa2..b45eaef 100644
+--- a/desktop/src/browser/view.rs
++++ b/desktop/src/browser/view.rs
+@@ -205,20 +205,27 @@ impl BrowserView {
+     fn frame_el(&self, frame: Arc<super::frame::Frame>, scale: f32) -> gpui::Div {
+         let b = self.bounds.get().size;
+         let dev = |l: Pixels| (f32::from(l) * scale).round() as u32;
+-        let stale = super::edge::stale(&frame, dev(b.width), dev(b.height));
+-        let (k, bg) = stale.unwrap_or((1.0, gpui::white().into()));
++        let (k, bg) = super::edge::look(&frame, dev(b.width), dev(b.height));
+         let side = |d: u32| px((d as f32 * k).round() / scale);
+-        let mut ground = div().absolute().size_full().bg(bg);
++        // The sheet clips to its box, not to its round corners: what reaches them is rounded here.
++        let r = px(crate::theme::size::SHEET_RADIUS());
++        let foot = side(frame.h) + r > b.height;
++        let edge = side(frame.w) + r > b.width;
++        let mut ground = div().absolute().size_full().rounded_b(r).bg(bg);
+         for (i, tile) in frame.tiles.iter().enumerate() {
+             let (x, y) = frame.origin(i);
+             let size = tile.size(0);
++            let last = foot && y + size.height.0 as u32 == frame.h;
++            let right = edge && x + size.width.0 as u32 == frame.w;
+             let pic = img(tile.clone())
+                 .absolute()
+                 .top(side(y))
+                 .left(side(x))
+                 .w(side(x + size.width.0 as u32) - side(x))
+                 .h(side(y + size.height.0 as u32) - side(y))
+-                .object_fit(ObjectFit::Fill);
++                .object_fit(ObjectFit::Fill)
++                .when(last && x == 0, |p| p.rounded_bl(r))
++                .when(last && right, |p| p.rounded_br(r));
+             ground = ground.child(pic);
+         }
+         ground

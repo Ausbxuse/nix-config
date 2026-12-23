@@ -29,7 +29,7 @@
   source = pkgsValerie.applyPatches {
     name = "valerie-source";
     src = inputs.valerie;
-    patches = [./valerie-desktop.patch ./valerie-latency.patch ./valerie-server.patch ./valerie-hints.patch];
+    patches = [./valerie-desktop.patch ./valerie-latency.patch ./valerie-server.patch ./valerie-hints.patch ./valerie-corners.patch];
   };
   valerie =
     if (inputs.valerie.rev or null) == "41cb67c7f536de6ee219f7b252502d5885e2f45b"
